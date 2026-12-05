@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, setStoredToken } from '../api';
+import { LegalNoticeModal } from './LegalNoticeModal';
 import type { Term, User } from '../types';
 
 export interface BeforeInstallPromptEvent extends Event {
@@ -51,6 +52,8 @@ export const WelcomeModal: React.FC<Props> = ({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [inviteOnly, setInviteOnly] = useState(false);
+  const [kvkkAccepted, setKvkkAccepted] = useState(false);
+  const [legalOpen, setLegalOpen] = useState(false);
 
   const isIos = useMemo(
     () => typeof navigator !== 'undefined' && /iphone|ipad|ipod/i.test(navigator.userAgent),
@@ -68,6 +71,8 @@ export const WelcomeModal: React.FC<Props> = ({
 
   useEffect(() => {
     if (!open) return;
+    setKvkkAccepted(false);
+    setError(null);
     apiFetch<{ invite_only: boolean }>('/api/auth/registration-status')
       .then((d) => {
         setInviteOnly(Boolean(d.invite_only));
@@ -92,6 +97,10 @@ export const WelcomeModal: React.FC<Props> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (mode === 'register' && !kvkkAccepted) {
+      setError('Kayıt olmak için KVKK aydınlatma ve açık rıza onayını işaretlemelisiniz.');
+      return;
+    }
     setBusy(true);
     try {
       const path = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
@@ -102,6 +111,7 @@ export const WelcomeModal: React.FC<Props> = ({
               username,
               password,
               selected_term_id: selectedTermId === '' ? null : Number(selectedTermId),
+              kvkk_accepted: kvkkAccepted,
             };
       const data = await apiFetch<{ user: User; token: string }>(path, {
         method: 'POST',
@@ -235,22 +245,47 @@ export const WelcomeModal: React.FC<Props> = ({
                 </div>
 
                 {mode === 'register' && (
-                  <div>
-                    <label className="mb-1 block text-xs font-semibold text-stone-600 dark:text-stone-300">
-                      Dönem / Staj
+                  <>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-stone-600 dark:text-stone-300">
+                        Dönem / Staj
+                      </label>
+                      <select
+                        value={selectedTermId}
+                        onChange={(e) => setSelectedTermId(e.target.value ? Number(e.target.value) : '')}
+                        className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm outline-none focus:border-clinic-teal dark:border-stone-700 dark:bg-stone-900"
+                      >
+                        {terms.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-stone-200 bg-white p-2.5 text-[11px] leading-relaxed text-stone-700 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300">
+                      <input
+                        type="checkbox"
+                        required
+                        checked={kvkkAccepted}
+                        onChange={(e) => setKvkkAccepted(e.target.checked)}
+                        className="mt-0.5 shrink-0 accent-clinic-teal"
+                      />
+                      <span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            setLegalOpen(true);
+                          }}
+                          className="font-semibold text-clinic-teal underline"
+                        >
+                          KVKK Aydınlatma Metni
+                        </button>
+                        &apos;ni okudum; takma ad ve çalışma verilerimin yurt dışı sunucuda işlenmesine onay veriyorum.
+                      </span>
                     </label>
-                    <select
-                      value={selectedTermId}
-                      onChange={(e) => setSelectedTermId(e.target.value ? Number(e.target.value) : '')}
-                      className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm outline-none focus:border-clinic-teal dark:border-stone-700 dark:bg-stone-900"
-                    >
-                      {terms.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  </>
                 )}
 
                 {error && (
@@ -422,6 +457,7 @@ export const WelcomeModal: React.FC<Props> = ({
           </div>
         </div>
       </div>
+      <LegalNoticeModal open={legalOpen} onClose={() => setLegalOpen(false)} initialTab="kvkk" />
     </div>
   );
 };

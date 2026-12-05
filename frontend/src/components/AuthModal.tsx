@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, ShieldCheck } from 'lucide-react';
 import { apiFetch, setStoredToken } from '../api';
+import { LegalNoticeModal } from './LegalNoticeModal';
 import type { Term, User } from '../types';
 
 interface Props {
@@ -18,9 +19,13 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [inviteOnly, setInviteOnly] = useState(false);
+  const [kvkkAccepted, setKvkkAccepted] = useState(false);
+  const [legalOpen, setLegalOpen] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    setKvkkAccepted(false);
+    setError('');
     apiFetch<{ invite_only: boolean }>('/api/auth/registration-status')
       .then((d) => {
         setInviteOnly(Boolean(d.invite_only));
@@ -42,12 +47,21 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (mode === 'register' && !kvkkAccepted) {
+      setError('Kayıt olmak için KVKK aydınlatma ve açık rıza onayını işaretlemelisiniz.');
+      return;
+    }
     setLoading(true);
     try {
       const endpoint = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
       const body =
         mode === 'register'
-          ? { username, password, selected_term_id: selectedTermId === '' ? null : Number(selectedTermId) }
+          ? {
+              username,
+              password,
+              selected_term_id: selectedTermId === '' ? null : Number(selectedTermId),
+              kvkk_accepted: kvkkAccepted,
+            }
           : { username, password };
       const data = await apiFetch<{ user: User; token: string }>(endpoint, {
         method: 'POST',
@@ -119,23 +133,48 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
           </div>
 
           {mode === 'register' && (
-            <div>
-              <label className="mb-1 block text-xs font-medium text-stone-700 dark:text-stone-300">
-                Dönem / Staj Seçimi (yalnız buradaki içerikler gösterilir)
+            <>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-stone-700 dark:text-stone-300">
+                  Dönem / Staj Seçimi (yalnız buradaki içerikler gösterilir)
+                </label>
+                <select
+                  required
+                  value={selectedTermId}
+                  onChange={(e) => setSelectedTermId(Number(e.target.value))}
+                  className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-900"
+                >
+                  {terms.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-stone-200 bg-stone-50 p-2.5 text-[11px] leading-relaxed text-stone-700 dark:border-stone-700 dark:bg-stone-900/60 dark:text-stone-300">
+                <input
+                  type="checkbox"
+                  required
+                  checked={kvkkAccepted}
+                  onChange={(e) => setKvkkAccepted(e.target.checked)}
+                  className="mt-0.5 shrink-0 accent-clinic-teal"
+                />
+                <span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setLegalOpen(true);
+                    }}
+                    className="font-semibold text-clinic-teal underline"
+                  >
+                    KVKK Aydınlatma ve Açık Rıza Metni
+                  </button>
+                  &apos;ni okudum; takma ad ve çalışma verilerimin yurt dışı sunucuda işlenmesine onay veriyorum.
+                </span>
               </label>
-              <select
-                required
-                value={selectedTermId}
-                onChange={(e) => setSelectedTermId(Number(e.target.value))}
-                className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-900"
-              >
-                {terms.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+            </>
           )}
 
           {error && (
@@ -163,6 +202,7 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
               type="button"
               onClick={() => {
                 setMode(mode === 'login' ? 'register' : 'login');
+                setKvkkAccepted(false);
                 setError('');
               }}
               className="font-medium text-clinic-teal hover:underline"
@@ -179,6 +219,7 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
           </button>
         </div>
       </div>
+      <LegalNoticeModal open={legalOpen} onClose={() => setLegalOpen(false)} initialTab="kvkk" />
     </div>
   );
 };

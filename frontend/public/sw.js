@@ -1,5 +1,5 @@
-const CACHE_NAME = 'gelengi-v3';
-const APP_SHELL = ['/manifest.webmanifest', '/logo.svg', '/icons/icon-192.png'];
+const CACHE_NAME = 'gelengi-v4';
+const APP_SHELL = ['/logo.svg', '/icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -25,7 +25,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname === '/sw.js') return;
+  if (url.pathname === '/sw.js' || url.pathname === '/manifest.webmanifest') return;
 
   // API: Network-first (çevrimdışıysa önbellekten dön)
   if (url.pathname.startsWith('/api/')) {

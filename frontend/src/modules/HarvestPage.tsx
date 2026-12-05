@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Layers, Plus, Sparkles } from 'lucide-react';
 import { apiFetch } from '../api';
+import { ContentDisclaimerBox } from '../components/LegalNoticeModal';
 import { canUserVerifyTerm } from '../storage';
 import type { CollectedQuestion, ExamSession, Term, User } from '../types';
 
@@ -23,6 +24,7 @@ export const HarvestPage: React.FC<Props> = ({ user, activeTerm }) => {
   const [stem, setStem] = useState('');
   const [optionsText, setOptionsText] = useState('');
   const [answerHint, setAnswerHint] = useState('');
+  const [harvestDisclaimer, setHarvestDisclaimer] = useState(false);
   const [notice, setNotice] = useState('');
 
   const loadSessions = async () => {
@@ -74,7 +76,7 @@ export const HarvestPage: React.FC<Props> = ({ user, activeTerm }) => {
 
   const addQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedSession) return;
+    if (!selectedSession || !harvestDisclaimer) return;
     setNotice('');
     const options = optionsText
       .split('\n')
@@ -87,6 +89,7 @@ export const HarvestPage: React.FC<Props> = ({ user, activeTerm }) => {
     setStem('');
     setOptionsText('');
     setAnswerHint('');
+    setHarvestDisclaimer(false);
     setNotice('Soru havuza eklendi ve benzerlik grubuna yerleştirildi.');
     loadQuestions(selectedSession.id);
     loadSessions();
@@ -210,6 +213,7 @@ export const HarvestPage: React.FC<Props> = ({ user, activeTerm }) => {
               placeholder="Tahmini cevap / ipucu"
               className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
             />
+            <ContentDisclaimerBox checked={harvestDisclaimer} onChange={setHarvestDisclaimer} />
             <button
               type="submit"
               className="w-full rounded-xl bg-clinic-amber py-2 text-xs font-bold text-white hover:bg-amber-700"

@@ -14,6 +14,12 @@ const importCsvSchema = z.object({
   replace_existing: z.boolean().optional().default(false),
 });
 
+const dateRegex = /^(\d{4}-\d{2}-\d{2})?$/;
+const examDateSchema = z.object({
+  exam_start_date: z.string().trim().regex(dateRegex, 'Geçersiz başlangıç tarihi (YYYY-AA-GG).'),
+  exam_end_date: z.string().trim().regex(dateRegex, 'Geçersiz bitiş tarihi (YYYY-AA-GG).').default(''),
+});
+
 const COURSE_PALETTE = [
   '#0F6B5E',
   '#C87D32',
@@ -90,7 +96,9 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
 
   router.get('/terms', (_req, res) => {
     const terms = db
-      .prepare('SELECT id, code, name, kind, sort_order FROM terms ORDER BY sort_order ASC, id ASC')
+      .prepare(
+        'SELECT id, code, name, kind, sort_order, exam_start_date, exam_end_date FROM terms ORDER BY sort_order ASC, id ASC'
+      )
       .all();
     res.json({ terms });
   });
@@ -109,7 +117,9 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
 
   router.get('/terms/:termId/syllabus', (req, res) => {
     const termId = Number(req.params.termId);
-    const term = db.prepare('SELECT id, code, name, kind, sort_order FROM terms WHERE id = ?').get(termId);
+    const term = db
+      .prepare('SELECT id, code, name, kind, sort_order, exam_start_date, exam_end_date FROM terms WHERE id = ?')
+      .get(termId);
     if (!term) {
       return res.status(404).json({ error: 'Dönem veya staj bulunamadı.' });
     }
@@ -340,6 +350,42 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
     ).run(req.user!.id, topicId, parsed.data.status);
 
     res.json({ ok: true, topic_id: topicId, status: parsed.data.status });
+  });
+
+  router.patch('/terms/:termId/exam-date', requireAuth, (req, res) => {
+    const termId = Number(req.params.termId);
+    if (!hasTermRole(req.user, termId, ['moderator'])) {
+      return res.status(403).json({ error: 'Bu dönem için sınav tarihini yalnızca moderatör veya admin güncelleyebilir.' });
+    }
+    const parsed = examDateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz sınav tarihi.' });
+    }
+    const existing = db.prepare('SELECT id FROM terms WHERE id = ?').get(termId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Dönem veya staj bulunamadı.' });
+    }
+
+    const start = parsed.data.exam_start_date;
+    const end = parsed.data.exam_end_date && start && parsed.data.exam_end_date >= start
+      ? parsed.data.exam_end_date
+      : '';
+
+    db.prepare('UPDATE terms SET exam_start_date = ?, exam_end_date = ? WHERE id = ?').run(start, end, termId);
+
+    logAudit(db, {
+      action: 'curriculum.exam_date_updated',
+      actorId: req.user!.id,
+      actorRole: primaryRoleLabel(req.user!),
+      targetType: 'term',
+      targetId: termId,
+      meta: { exam_start_date: start, exam_end_date: end },
+    });
+
+    const term = db
+      .prepare('SELECT id, code, name, kind, sort_order, exam_start_date, exam_end_date FROM terms WHERE id = ?')
+      .get(termId);
+    res.json({ term });
   });
 
   return router;

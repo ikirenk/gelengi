@@ -22,6 +22,8 @@ export interface Term {
   name: string;
   kind: 'donem' | 'staj';
   sort_order: number;
+  exam_start_date?: string;
+  exam_end_date?: string;
 }
 
 export interface Course {

@@ -10,6 +10,8 @@ const termSchema = z.object({
   name: z.string().trim().min(3).max(120),
   kind: z.enum(['donem', 'staj']),
   sort_order: z.number().int().min(0).default(0),
+  exam_start_date: z.string().trim().regex(/^(\d{4}-\d{2}-\d{2})?$/).optional().default(''),
+  exam_end_date: z.string().trim().regex(/^(\d{4}-\d{2}-\d{2})?$/).optional().default(''),
 });
 
 const termPatchSchema = termSchema.partial();
@@ -305,8 +307,17 @@ export function createAdminRouter({ db }: ModuleContext): Router {
       return res.status(409).json({ error: 'Bu kodla başka bir dönem veya staj zaten var.' });
     }
     const info = db
-      .prepare('INSERT INTO terms (code, name, kind, sort_order) VALUES (?, ?, ?, ?)')
-      .run(parsed.data.code, parsed.data.name, parsed.data.kind, parsed.data.sort_order);
+      .prepare(
+        'INSERT INTO terms (code, name, kind, sort_order, exam_start_date, exam_end_date) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(
+        parsed.data.code,
+        parsed.data.name,
+        parsed.data.kind,
+        parsed.data.sort_order,
+        parsed.data.exam_start_date,
+        parsed.data.exam_end_date
+      );
 
     const termId = Number(info.lastInsertRowid);
     logAudit(db, {
@@ -327,17 +338,29 @@ export function createAdminRouter({ db }: ModuleContext): Router {
       return res.status(400).json({ error: 'Geçersiz veri.' });
     }
     const existing = db.prepare('SELECT * FROM terms WHERE id = ?').get(id) as
-      | { id: number; code: string; name: string; kind: string; sort_order: number }
+      | {
+          id: number;
+          code: string;
+          name: string;
+          kind: string;
+          sort_order: number;
+          exam_start_date: string;
+          exam_end_date: string;
+        }
       | undefined;
     if (!existing) {
       return res.status(404).json({ error: 'Dönem/staj bulunamadı.' });
     }
 
-    db.prepare('UPDATE terms SET code = ?, name = ?, kind = ?, sort_order = ? WHERE id = ?').run(
+    db.prepare(
+      'UPDATE terms SET code = ?, name = ?, kind = ?, sort_order = ?, exam_start_date = ?, exam_end_date = ? WHERE id = ?'
+    ).run(
       parsed.data.code ?? existing.code,
       parsed.data.name ?? existing.name,
       parsed.data.kind ?? existing.kind,
       parsed.data.sort_order ?? existing.sort_order,
+      parsed.data.exam_start_date ?? existing.exam_start_date,
+      parsed.data.exam_end_date ?? existing.exam_end_date,
       id
     );
     const term = db.prepare('SELECT * FROM terms WHERE id = ?').get(id);

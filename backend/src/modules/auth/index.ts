@@ -14,6 +14,11 @@ const registerSchema = z.object({
     .regex(/^[a-zA-Z0-9_.-]+$/, 'Sadece harf, rakam, nokta, tire ve alt çizgi kullanılabilir.'),
   password: z.string().min(6, 'Şifre en az 6 karakter olmalı.').max(128),
   selected_term_id: z.number().int().positive().nullable().optional(),
+  kvkk_accepted: z.literal(true, {
+    errorMap: () => ({
+      message: 'Kayıt olmak için KVKK aydınlatma ve açık rıza onayını işaretlemelisiniz.',
+    }),
+  }),
 });
 
 const loginSchema = z.object({
@@ -71,7 +76,9 @@ export function createAuthRouter({ db, config }: ModuleContext): Router {
 
     const passwordHash = hashPassword(password);
     const info = db
-      .prepare('INSERT INTO users (username, password_hash, selected_term_id) VALUES (?, ?, ?)')
+      .prepare(
+        "INSERT INTO users (username, password_hash, selected_term_id, kvkk_accepted_at) VALUES (?, ?, ?, datetime('now'))"
+      )
       .run(username, passwordHash, termId);
     const userId = Number(info.lastInsertRowid);
 

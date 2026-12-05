@@ -25,6 +25,118 @@ const reviewSchema = z.object({
 export function createOralRouter({ db }: ModuleContext): Router {
   const router = Router();
 
+  router.get('/stats', (req, res) => {
+    const rawTerm = req.query.term_id ?? req.query.termId;
+    const rawCourse = req.query.course_id ?? req.query.courseId;
+    const termId = rawTerm ? Number(rawTerm) : null;
+    const courseId = rawCourse ? Number(rawCourse) : null;
+    const userId = req.user?.id ?? -1;
+
+    const clauses: string[] = ["t.kind = 'staj'"];
+    const params: unknown[] = [userId];
+
+    if (termId && !Number.isNaN(termId)) {
+      const term = db.prepare('SELECT id, kind FROM terms WHERE id = ?').get(termId) as
+        | { id: number; kind: string }
+        | undefined;
+      if (!term || term.kind !== 'staj') {
+        return res.json({
+          total: 0,
+          reviewed_count: 0,
+          new_count: 0,
+          young_count: 0,
+          mature_count: 0,
+          due_today: 0,
+          due_reviews: 0,
+          due_tomorrow: 0,
+          due_7d: 0,
+          avg_ease: 2.5,
+          upcoming_7d: Array.from({ length: 7 }, (_, idx) => ({
+            day_offset: idx,
+            label: idx === 0 ? 'Bugün' : idx === 1 ? 'Yarın' : `+${idx}g`,
+            due_count: 0,
+          })),
+        });
+      }
+      clauses.push('oq.term_id = ?');
+      params.push(termId);
+    }
+    if (courseId && !Number.isNaN(courseId)) {
+      clauses.push('oq.course_id = ?');
+      params.push(courseId);
+    }
+
+    const where = `WHERE ${clauses.join(' AND ')}`;
+    const agg = db
+      .prepare(
+        `
+        SELECT
+          COUNT(oq.id) AS total,
+          SUM(CASE WHEN r.oral_question_id IS NOT NULL THEN 1 ELSE 0 END) AS reviewed_count,
+          SUM(CASE WHEN r.oral_question_id IS NULL THEN 1 ELSE 0 END) AS new_count,
+          SUM(CASE WHEN r.oral_question_id IS NOT NULL AND r.interval_days < 21 THEN 1 ELSE 0 END) AS young_count,
+          SUM(CASE WHEN r.oral_question_id IS NOT NULL AND r.interval_days >= 21 THEN 1 ELSE 0 END) AS mature_count,
+          SUM(CASE WHEN r.oral_question_id IS NULL OR r.due_at <= datetime('now') THEN 1 ELSE 0 END) AS due_today,
+          SUM(CASE WHEN r.oral_question_id IS NOT NULL AND r.due_at <= datetime('now') THEN 1 ELSE 0 END) AS due_reviews,
+          SUM(CASE WHEN r.oral_question_id IS NOT NULL AND r.due_at > datetime('now') AND r.due_at <= datetime('now', '+1 day') THEN 1 ELSE 0 END) AS due_tomorrow,
+          SUM(CASE WHEN r.oral_question_id IS NOT NULL AND r.due_at <= datetime('now', '+7 days') THEN 1 ELSE 0 END) AS due_7d,
+          ROUND(AVG(CASE WHEN r.oral_question_id IS NOT NULL THEN r.ease_factor ELSE NULL END), 2) AS avg_ease
+        FROM oral_questions oq
+        JOIN terms t ON t.id = oq.term_id
+        LEFT JOIN oral_reviews r ON r.oral_question_id = oq.id AND r.user_id = ?
+        ${where}
+      `
+      )
+      .get(...params) as {
+      total: number;
+      reviewed_count: number | null;
+      new_count: number | null;
+      young_count: number | null;
+      mature_count: number | null;
+      due_today: number | null;
+      due_reviews: number | null;
+      due_tomorrow: number | null;
+      due_7d: number | null;
+      avg_ease: number | null;
+    };
+
+    const scheduleRows = db
+      .prepare(
+        `
+        SELECT
+          CAST(MAX(0, MIN(6, julianday(date(r.due_at)) - julianday(date('now')))) AS INTEGER) AS day_offset,
+          COUNT(*) AS cnt
+        FROM oral_questions oq
+        JOIN terms t ON t.id = oq.term_id
+        JOIN oral_reviews r ON r.oral_question_id = oq.id AND r.user_id = ?
+        ${where} AND date(r.due_at) <= date('now', '+6 days')
+        GROUP BY day_offset
+      `
+      )
+      .all(...params) as Array<{ day_offset: number; cnt: number }>;
+
+    const countsByOffset = new Map(scheduleRows.map((r) => [r.day_offset, r.cnt]));
+    const upcoming_7d = Array.from({ length: 7 }, (_, idx) => ({
+      day_offset: idx,
+      label: idx === 0 ? 'Bugün' : idx === 1 ? 'Yarın' : `+${idx}g`,
+      due_count: countsByOffset.get(idx) ?? 0,
+    }));
+
+    res.json({
+      total: agg.total || 0,
+      reviewed_count: agg.reviewed_count || 0,
+      new_count: agg.new_count || 0,
+      young_count: agg.young_count || 0,
+      mature_count: agg.mature_count || 0,
+      due_today: agg.due_today || 0,
+      due_reviews: agg.due_reviews || 0,
+      due_tomorrow: agg.due_tomorrow || 0,
+      due_7d: agg.due_7d || 0,
+      avg_ease: agg.avg_ease ?? 2.5,
+      upcoming_7d,
+    });
+  });
+
   router.get('/questions', (req, res) => {
     const termId = req.query.term_id ? Number(req.query.term_id) : null;
     const courseId = req.query.course_id ? Number(req.query.course_id) : null;

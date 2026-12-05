@@ -28,6 +28,12 @@ if ('serviceWorker' in navigator) {
   });
 }
 
+try {
+  (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
+} catch {
+  // Desteklemeyen tarayıcılarda yoksay
+}
+
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <App />

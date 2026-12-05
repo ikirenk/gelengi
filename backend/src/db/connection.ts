@@ -14,12 +14,26 @@ export function openDatabase(dbPath: string): Database.Database {
   db.exec(SCHEMA_SQL);
 
   // Mevcut veritabanları için güvenli şema güncellemesi
+  const termCols = db.prepare('PRAGMA table_info(terms)').all() as Array<{ name: string }>;
+  if (!termCols.some((c) => c.name === 'exam_start_date')) {
+    db.exec("ALTER TABLE terms ADD COLUMN exam_start_date TEXT NOT NULL DEFAULT ''");
+  }
+  if (!termCols.some((c) => c.name === 'exam_end_date')) {
+    db.exec("ALTER TABLE terms ADD COLUMN exam_end_date TEXT NOT NULL DEFAULT ''");
+  }
+  db.exec(
+    "UPDATE terms SET exam_start_date = '2026-12-30', exam_end_date = '2026-12-31' WHERE (code = 'D4-GC' OR LOWER(name) LIKE '%genel cerrahi%') AND exam_start_date = ''"
+  );
+
   const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
   if (!userCols.some((c) => c.name === 'selected_term_id')) {
     db.exec('ALTER TABLE users ADD COLUMN selected_term_id INTEGER REFERENCES terms(id) ON DELETE SET NULL');
   }
   if (!userCols.some((c) => c.name === 'is_active')) {
     db.exec('ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!userCols.some((c) => c.name === 'kvkk_accepted_at')) {
+    db.exec("ALTER TABLE users ADD COLUMN kvkk_accepted_at TEXT NOT NULL DEFAULT ''");
   }
 
   const topicCols = db.prepare('PRAGMA table_info(topics)').all() as Array<{ name: string }>;

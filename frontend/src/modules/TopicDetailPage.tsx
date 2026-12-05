@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { CardOriginBadge } from '../components/CardOriginBadge';
+import { ContentDisclaimerBox } from '../components/LegalNoticeModal';
 import { MarkdownBlock } from '../components/MarkdownBlock';
 import { PersonalScratchpad } from '../components/PersonalScratchpad';
 import {
@@ -48,6 +49,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
   // Ek bilgi formu
   const [noteCategory, setNoteCategory] = useState<ExtraNote['category']>('hoca_ipucu');
   const [noteContent, setNoteContent] = useState('');
+  const [noteDisclaimer, setNoteDisclaimer] = useState(false);
   const [noteMsg, setNoteMsg] = useState('');
 
   // Nota ekleme/düzenleme talebi modalı
@@ -57,7 +59,9 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
   >('topic_summary');
   const [proposalContent, setProposalContent] = useState('');
   const [proposalReason, setProposalReason] = useState('');
+  const [proposalDisclaimer, setProposalDisclaimer] = useState(false);
   const [proposalNotice, setProposalNotice] = useState('');
+  const [audioDisclaimer, setAudioDisclaimer] = useState(false);
 
   // Ses yükleme
   const [audioTitle, setAudioTitle] = useState('');
@@ -124,12 +128,14 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
       setProposalContent(topic.oral_super_summary);
     }
     setProposalReason('');
+    setProposalDisclaimer(false);
     setProposalNotice('');
     setProposalOpen(true);
   };
 
   const submitProposal = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!proposalDisclaimer) return;
     setProposalNotice('');
     try {
       await apiFetch('/api/proposals', {
@@ -151,6 +157,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
 
   const addExtraNote = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!noteDisclaimer) return;
     setNoteMsg('');
     try {
       const res = await apiFetch<{ note: ExtraNote }>(`/api/notes/topics/${topic.id}/extra`, {
@@ -159,6 +166,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
       });
       setExtraNotes((prev) => [res.note, ...prev]);
       setNoteContent('');
+      setNoteDisclaimer(false);
       setNoteMsg('Ek bilgi eklendi.');
     } catch (err) {
       setNoteMsg(err instanceof Error ? err.message : 'Eklenemedi.');
@@ -181,7 +189,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
 
   const uploadAudio = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!audioFile) return;
+    if (!audioFile || !audioDisclaimer) return;
     setUploading(true);
     try {
       const form = new FormData();
@@ -194,6 +202,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
       setRecordings((prev) => [res.recording, ...prev]);
       setAudioTitle('');
       setAudioFile(null);
+      setAudioDisclaimer(false);
     } finally {
       setUploading(false);
     }
@@ -380,6 +389,9 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
                   placeholder="Derste hocanın vurguladığı ayrıntıyı, akılda kalıcı kodlamayı veya faydalı kaynağı paylaş..."
                   className="w-full rounded-xl border border-stone-300 bg-white p-2.5 text-sm focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-900"
                 />
+                <div className="mt-2">
+                  <ContentDisclaimerBox checked={noteDisclaimer} onChange={setNoteDisclaimer} />
+                </div>
                 <div className="mt-2 flex items-center justify-between">
                   <span className="text-xs text-stone-500">{noteMsg}</span>
                   <button
@@ -464,6 +476,13 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
                     required
                     onChange={(e) => setAudioFile(e.target.files?.[0] || null)}
                     className="text-xs file:mr-3 file:rounded-lg file:border-0 file:bg-clinic-teal file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white"
+                  />
+                </div>
+                <div className="mt-3">
+                  <ContentDisclaimerBox
+                    checked={audioDisclaimer}
+                    onChange={setAudioDisclaimer}
+                    label="Bu ses kaydının öğretim üyesinin bilgisi ve açık izniyle alındığını, telif/KVKK ihlali oluşturmadığını ve tüm hukuki sorumluluğun bana ait olduğunu kabul ediyorum."
                   />
                 </div>
                 <div className="mt-3 flex justify-end">
@@ -603,6 +622,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
               placeholder="Değişiklik gerekçesi (ör. Güncel kılavuz dozu eklendi)"
               className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
             />
+            <ContentDisclaimerBox checked={proposalDisclaimer} onChange={setProposalDisclaimer} />
             {proposalNotice && <p className="text-xs font-semibold text-clinic-teal">{proposalNotice}</p>}
             <div className="flex justify-end gap-2">
               <button

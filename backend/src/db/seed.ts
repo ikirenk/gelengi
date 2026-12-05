@@ -60,6 +60,9 @@ export function seedDatabaseIfEmpty(db: Database.Database): void {
     const gcTermId = Number(
       insertTerm.run('D4-GC', 'Dönem 4 — Genel Cerrahi Stajı', 'staj', 4).lastInsertRowid
     );
+    db.prepare(
+      "UPDATE terms SET exam_start_date = '2026-12-30', exam_end_date = '2026-12-31' WHERE id = ?"
+    ).run(gcTermId);
     insertTerm.run('D4-DAH', 'Dönem 4 — Dahiliye Stajı', 'staj', 5);
     insertTerm.run('D4-PED', 'Dönem 4 — Pediatri Stajı', 'staj', 6);
     insertTerm.run('D4-KHD', 'Dönem 4 — Kadın Hastalıkları ve Doğum Stajı', 'staj', 7);

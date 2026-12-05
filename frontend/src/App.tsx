@@ -19,6 +19,7 @@ import { apiFetch, setStoredToken } from './api';
 import { AuthModal } from './components/AuthModal';
 import { AccountModal } from './components/AccountModal';
 import { InstallPrompt } from './components/InstallPrompt';
+import { LegalNoticeModal } from './components/LegalNoticeModal';
 import { QrReminderBar } from './components/QrReminderBar';
 import {
   ONBOARDED_KEY,
@@ -48,6 +49,7 @@ export function App() {
   const [accountOpen, setAccountOpen] = useState(false);
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [welcomeFocus, setWelcomeFocus] = useState<'auth' | 'install'>('auth');
+  const [legalTab, setLegalTab] = useState<'kvkk' | 'disclaimer' | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [deferredInstallPrompt, setDeferredInstallPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
@@ -296,6 +298,28 @@ export function App() {
           {tab === 'admin' && user?.isAdmin && (
             <AdminPage user={user} onTermsChanged={() => loadTerms().catch(() => undefined)} />
           )}
+
+          <footer className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-stone-200 pt-4 text-[11px] text-stone-500 dark:border-stone-800 dark:text-stone-400">
+            <span>
+              Gelengi gönüllü öğrenci çalışma platformudur; içerikler tıbbi tavsiye niteliğinde değildir ve yüklenen metinlerin sorumluluğu yükleyen kullanıcıya aittir.
+            </span>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setLegalTab('kvkk')}
+                className="font-semibold text-clinic-teal hover:underline"
+              >
+                KVKK Aydınlatma Metni
+              </button>
+              <button
+                type="button"
+                onClick={() => setLegalTab('disclaimer')}
+                className="font-semibold text-clinic-amber hover:underline"
+              >
+                Sorumluluk Reddi
+              </button>
+            </div>
+          </footer>
         </main>
       </div>
 
@@ -353,6 +377,12 @@ export function App() {
         deferredPrompt={deferredInstallPrompt}
         onInstallAccepted={() => setDeferredInstallPrompt(null)}
         initialFocus={welcomeFocus}
+      />
+
+      <LegalNoticeModal
+        open={legalTab !== null}
+        onClose={() => setLegalTab(null)}
+        initialTab={legalTab || 'kvkk'}
       />
     </div>
   );

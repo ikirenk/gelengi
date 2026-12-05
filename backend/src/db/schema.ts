@@ -4,7 +4,9 @@ CREATE TABLE IF NOT EXISTS terms (
   code TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('donem', 'staj')),
-  sort_order INTEGER NOT NULL DEFAULT 0
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  exam_start_date TEXT NOT NULL DEFAULT '',
+  exam_end_date TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -13,6 +15,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   selected_term_id INTEGER REFERENCES terms(id) ON DELETE SET NULL,
   is_active INTEGER NOT NULL DEFAULT 1,
+  kvkk_accepted_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

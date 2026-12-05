@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Award,
+  BarChart3,
   BookOpen,
   BrainCircuit,
   CheckSquare,
@@ -16,6 +17,7 @@ import {
   Timer,
 } from 'lucide-react';
 import { apiFetch } from '../api';
+import { ContentDisclaimerBox } from '../components/LegalNoticeModal';
 import { MarkdownBlock } from '../components/MarkdownBlock';
 import { getAnonOralSm2Map, getAnonTopicProgress, setAnonOralSm2State } from '../storage';
 import type { Course, OralQuestion, Term, TopicDetail, TopicListItem, User } from '../types';
@@ -27,6 +29,29 @@ interface Props {
 }
 
 type OralMode = 'sm2' | 'sim' | 'summaries';
+
+interface OralStats {
+  total: number;
+  reviewed_count: number;
+  new_count: number;
+  young_count: number;
+  mature_count: number;
+  due_today: number;
+  due_reviews: number;
+  due_tomorrow: number;
+  due_7d: number;
+  avg_ease: number;
+  upcoming_7d: Array<{ day_offset: number; label: string; due_count: number }>;
+}
+
+function previewSm2Interval(qualityChoice: 1 | 2 | 3 | 4, ease = 2.5, interval = 0, reps = 0): number {
+  const qMap: Record<number, number> = { 1: 1, 2: 3, 3: 4, 4: 5 };
+  const q = qMap[qualityChoice] ?? 4;
+  if (q < 3) return 1;
+  if (reps === 0) return 1;
+  if (reps === 1) return 6;
+  return Math.max(1, Math.round(interval * ease));
+}
 
 export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic }) => {
   const [mode, setMode] = useState<OralMode>('sm2');
@@ -40,6 +65,7 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
   const [questions, setQuestions] = useState<OralQuestion[]>([]);
 
   // Aralıklı Tekrar (SM-2 / Anki) durumu
+  const [oralStats, setOralStats] = useState<OralStats | null>(null);
   const [sm2Queue, setSm2Queue] = useState<OralQuestion[]>([]);
   const [sm2Index, setSm2Index] = useState(0);
   const [sm2ShowAnswer, setSm2ShowAnswer] = useState(false);
@@ -71,6 +97,7 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
   const [formPoints, setFormPoints] = useState('');
   const [formModelAnswer, setFormModelAnswer] = useState('');
   const [formReason, setFormReason] = useState('');
+  const [oralDisclaimer, setOralDisclaimer] = useState(false);
   const [notice, setNotice] = useState('');
 
   const loadSyllabusAndQuestions = async () => {
@@ -112,6 +139,72 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
         return sylRes.topics[0]?.id || null;
       }
       return null;
+    });
+    loadOralStats(qRes.questions).catch(() => undefined);
+  };
+
+  const loadOralStats = async (questionList?: OralQuestion[]) => {
+    if (!activeTerm || activeTerm.kind !== 'staj') {
+      setOralStats(null);
+      return;
+    }
+    if (user) {
+      const params = new URLSearchParams({ term_id: String(activeTerm.id) });
+      if (courseFilter !== 'all') params.set('course_id', courseFilter);
+      const res = await apiFetch<OralStats>(`/api/oral/stats?${params.toString()}`);
+      setOralStats(res);
+      return;
+    }
+
+    const pool = questionList ?? questions;
+    const anonMap = getAnonOralSm2Map();
+    const now = new Date();
+    const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    let reviewed = 0;
+    let young = 0;
+    let mature = 0;
+    let dueRev = 0;
+    let dueTomorrow = 0;
+    let due7 = 0;
+    let easeSum = 0;
+    const buckets = [0, 0, 0, 0, 0, 0, 0];
+
+    for (const q of pool) {
+      const s = anonMap[q.id];
+      if (!s) continue;
+      reviewed += 1;
+      if (s.interval_days >= 21) mature += 1;
+      else young += 1;
+      easeSum += s.ease_factor || 2.5;
+      const due = new Date(s.due_at);
+      if (due <= now) dueRev += 1;
+      const diffDays = Math.floor((due.getTime() - todayEnd.getTime()) / (24 * 60 * 60 * 1000)) + 1;
+      const clamped = Math.max(0, diffDays);
+      if (clamped === 1) dueTomorrow += 1;
+      if (clamped <= 6) {
+        due7 += 1;
+        buckets[clamped] += 1;
+      }
+    }
+
+    const total = pool.length;
+    const newCount = Math.max(0, total - reviewed);
+    setOralStats({
+      total,
+      reviewed_count: reviewed,
+      new_count: newCount,
+      young_count: young,
+      mature_count: mature,
+      due_today: newCount + dueRev,
+      due_reviews: dueRev,
+      due_tomorrow: dueTomorrow,
+      due_7d: due7,
+      avg_ease: reviewed > 0 ? Number((easeSum / reviewed).toFixed(2)) : 2.5,
+      upcoming_7d: buckets.map((cnt, idx) => ({
+        day_offset: idx,
+        label: idx === 0 ? 'Bugün' : idx === 1 ? 'Yarın' : `+${idx}g`,
+        due_count: cnt,
+      })),
     });
   };
 
@@ -206,6 +299,7 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
     if (!user) {
       setAnonOralSm2State(q.id, res.review);
     }
+    loadOralStats().catch(() => undefined);
 
     setSm2ShowAnswer(false);
     if (sm2Index + 1 < sm2Queue.length) {
@@ -262,6 +356,7 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
     setFormPoints('');
     setFormModelAnswer('');
     setFormReason('');
+    setOralDisclaimer(false);
     setNotice('');
   };
 
@@ -272,11 +367,13 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
     setFormPoints(q.expected_points.join('\n'));
     setFormModelAnswer(q.model_answer);
     setFormReason('');
+    setOralDisclaimer(false);
     setNotice('');
   };
 
   const submitOralProposal = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!oralDisclaimer) return;
     const expected_points = formPoints
       .split('\n')
       .map((s) => s.trim())
@@ -372,6 +469,66 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
           Sözlü Konu Özetleri ({topics.length})
         </button>
       </div>
+
+      {/* Sözlü Spaced Repetition (Anki Benzeri) İstatistikleri */}
+      {mode === 'sm2' && oralStats && oralStats.total > 0 && !inSession && sm2Queue.length === 0 && (
+        <div className="rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-bold text-stone-800 dark:text-stone-200">
+              <BarChart3 className="h-4 w-4 text-clinic-teal" />
+              Sözlü Spaced Repetition İstatistikleri &amp; Scheduling
+            </span>
+            <span className="text-[11px] text-stone-500">
+              Ort. Kolaylık: <strong>{oralStats.avg_ease.toFixed(2)}x</strong> · 7 gün içinde tekrar: <strong>{oralStats.due_7d}</strong>
+            </span>
+          </div>
+
+          <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="rounded-xl bg-sky-50 px-3 py-2 dark:bg-sky-950/40">
+              <div className="text-[11px] text-sky-700 dark:text-sky-300">Yeni Soru</div>
+              <div className="text-base font-extrabold text-sky-900 dark:text-sky-100">{oralStats.new_count}</div>
+            </div>
+            <div className="rounded-xl bg-amber-50 px-3 py-2 dark:bg-amber-950/40">
+              <div className="text-[11px] text-amber-700 dark:text-amber-300">Genç (&lt;21g)</div>
+              <div className="text-base font-extrabold text-amber-900 dark:text-amber-100">{oralStats.young_count}</div>
+            </div>
+            <div className="rounded-xl bg-emerald-50 px-3 py-2 dark:bg-emerald-950/40">
+              <div className="text-[11px] text-emerald-700 dark:text-emerald-300">Olgun (≥21g)</div>
+              <div className="text-base font-extrabold text-emerald-900 dark:text-emerald-100">{oralStats.mature_count}</div>
+            </div>
+            <div className="rounded-xl bg-stone-100 px-3 py-2 dark:bg-stone-800">
+              <div className="text-[11px] text-stone-600 dark:text-stone-400">Bugün Tekrar</div>
+              <div className="text-base font-extrabold text-stone-900 dark:text-stone-100">{oralStats.due_reviews}</div>
+            </div>
+          </div>
+
+          <div>
+            <div className="mb-1.5 text-[11px] font-semibold text-stone-500">
+              Gelecek 7 Gün Planlanan Tekrarlar
+            </div>
+            <div className="grid grid-cols-7 gap-1.5">
+              {(() => {
+                const maxVal = Math.max(1, ...oralStats.upcoming_7d.map((d) => d.due_count));
+                return oralStats.upcoming_7d.map((day) => {
+                  const pct = Math.round((day.due_count / maxVal) * 100);
+                  return (
+                    <div key={day.day_offset} className="flex flex-col items-center gap-1">
+                      <div className="flex h-10 w-full items-end rounded bg-stone-100 p-0.5 dark:bg-stone-800">
+                        <div
+                          className="w-full rounded-xs bg-clinic-teal transition-all"
+                          style={{ height: day.due_count > 0 ? `${Math.max(12, pct)}%` : '0%' }}
+                        />
+                      </div>
+                      <span className="text-[10px] font-bold">{day.due_count}</span>
+                      <span className="text-[10px] text-stone-500">{day.label}</span>
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Ders Filtresi (SM-2 ve Simülasyon için) */}
       {mode !== 'summaries' && !inSession && sm2Queue.length === 0 && (
@@ -548,36 +705,44 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
                   </ul>
                 )}
 
-                <div className="grid grid-cols-4 gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => rateSm2Question(currentSm2, 1)}
-                    className="rounded-xl bg-rose-100 py-2.5 text-xs font-bold text-rose-800 hover:bg-rose-200 dark:bg-rose-950/70 dark:text-rose-200"
-                  >
-                    Tekrar (1g)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => rateSm2Question(currentSm2, 2)}
-                    className="rounded-xl bg-amber-100 py-2.5 text-xs font-bold text-amber-800 hover:bg-amber-200 dark:bg-amber-950/70 dark:text-amber-200"
-                  >
-                    Zor
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => rateSm2Question(currentSm2, 3)}
-                    className="rounded-xl bg-emerald-100 py-2.5 text-xs font-bold text-emerald-800 hover:bg-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-200"
-                  >
-                    İyi
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => rateSm2Question(currentSm2, 4)}
-                    className="rounded-xl bg-sky-100 py-2.5 text-xs font-bold text-sky-800 hover:bg-sky-200 dark:bg-sky-950/70 dark:text-sky-200"
-                  >
-                    Kolay
-                  </button>
-                </div>
+                {(() => {
+                  const anonPrev = !user ? getAnonOralSm2Map()[currentSm2.id] : undefined;
+                  const e = anonPrev?.ease_factor ?? currentSm2.ease_factor ?? 2.5;
+                  const ivl = anonPrev?.interval_days ?? currentSm2.interval_days ?? 0;
+                  const reps = anonPrev?.repetitions ?? currentSm2.repetitions ?? 0;
+                  return (
+                    <div className="grid grid-cols-4 gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => rateSm2Question(currentSm2, 1)}
+                        className="rounded-xl bg-rose-100 py-2.5 text-xs font-bold text-rose-800 hover:bg-rose-200 dark:bg-rose-950/70 dark:text-rose-200"
+                      >
+                        Tekrar (1g)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => rateSm2Question(currentSm2, 2)}
+                        className="rounded-xl bg-amber-100 py-2.5 text-xs font-bold text-amber-800 hover:bg-amber-200 dark:bg-amber-950/70 dark:text-amber-200"
+                      >
+                        Zor ({previewSm2Interval(2, e, ivl, reps)}g)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => rateSm2Question(currentSm2, 3)}
+                        className="rounded-xl bg-emerald-100 py-2.5 text-xs font-bold text-emerald-800 hover:bg-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-200"
+                      >
+                        İyi ({previewSm2Interval(3, e, ivl, reps)}g)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => rateSm2Question(currentSm2, 4)}
+                        className="rounded-xl bg-sky-100 py-2.5 text-xs font-bold text-sky-800 hover:bg-sky-200 dark:bg-sky-950/70 dark:text-sky-200"
+                      >
+                        Kolay ({previewSm2Interval(4, e, ivl, reps)}g)
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -889,6 +1054,7 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
               placeholder="Not / kaynak gerekçesi"
               className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
             />
+            <ContentDisclaimerBox checked={oralDisclaimer} onChange={setOralDisclaimer} />
             {notice && <p className="text-xs font-semibold text-clinic-teal">{notice}</p>}
             <div className="flex justify-end gap-2">
               <button

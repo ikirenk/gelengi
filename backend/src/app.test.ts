@@ -46,20 +46,26 @@ async function loginAs(username: string, password = 'gelengi-demo-123'): Promise
 }
 
 describe('Gelengi API entegrasyon testleri', () => {
-  it('yalnızca kullanıcı adı ve şifre ile kayıt ve giriş yapar, scrypt hash saklar ve /me oturumu yeniler', async () => {
+  it('yalnızca kullanıcı adı, şifre ve KVKK onayı ile kayıt ve giriş yapar, scrypt hash saklar ve /me oturumu yeniler', async () => {
+    const noKvkk = await request(app)
+      .post('/api/auth/register')
+      .send({ username: 'kvkk_yok', password: 'guvenli-sifre-99' });
+    expect(noKvkk.status).toBe(400);
+
     const reg = await request(app)
       .post('/api/auth/register')
-      .send({ username: 'yeni_hekim', password: 'guvenli-sifre-99' });
+      .send({ username: 'yeni_hekim', password: 'guvenli-sifre-99', kvkk_accepted: true });
 
     expect(reg.status).toBe(201);
     expect(reg.body.user.username).toBe('yeni_hekim');
     expect(reg.body.token).toBeTruthy();
 
     const row = db
-      .prepare('SELECT password_hash FROM users WHERE username = ?')
-      .get('yeni_hekim') as { password_hash: string };
+      .prepare('SELECT password_hash, kvkk_accepted_at FROM users WHERE username = ?')
+      .get('yeni_hekim') as { password_hash: string; kvkk_accepted_at: string };
     expect(row.password_hash.startsWith('scrypt:')).toBe(true);
     expect(row.password_hash).not.toContain('guvenli-sifre-99');
+    expect(row.kvkk_accepted_at).toBeTruthy();
 
     const me = await request(app)
       .get('/api/auth/me')
@@ -87,10 +93,10 @@ describe('Gelengi API entegrasyon testleri', () => {
     expect(samePerson.status).toBe(409);
 
     // Dönem 1'e 3 adet QA eklenebilir, 4. reddedilir
-    const u1 = await request(app).post('/api/auth/register').send({ username: 'qa_test_a', password: 'password123' });
-    const u2 = await request(app).post('/api/auth/register').send({ username: 'qa_test_b', password: 'password123' });
-    const u3 = await request(app).post('/api/auth/register').send({ username: 'qa_test_c', password: 'password123' });
-    const u4 = await request(app).post('/api/auth/register').send({ username: 'qa_test_d', password: 'password123' });
+    const u1 = await request(app).post('/api/auth/register').send({ username: 'qa_test_a', password: 'password123', kvkk_accepted: true });
+    const u2 = await request(app).post('/api/auth/register').send({ username: 'qa_test_b', password: 'password123', kvkk_accepted: true });
+    const u3 = await request(app).post('/api/auth/register').send({ username: 'qa_test_c', password: 'password123', kvkk_accepted: true });
+    const u4 = await request(app).post('/api/auth/register').send({ username: 'qa_test_d', password: 'password123', kvkk_accepted: true });
 
     for (const uname of [u1.body.user.username, u2.body.user.username, u3.body.user.username]) {
       const r = await request(app)
@@ -252,6 +258,7 @@ describe('Gelengi API entegrasyon testleri', () => {
       username: 'stajyer_hekim',
       password: 'guvenli-sifre-88',
       selected_term_id: 4,
+      kvkk_accepted: true,
     });
     expect(reg.status).toBe(201);
     expect(reg.body.user.selected_term_id).toBe(4);
@@ -602,7 +609,7 @@ describe('Gelengi API entegrasyon testleri', () => {
 
     const blockedReg = await request(app)
       .post('/api/auth/register')
-      .send({ username: 'disardan_kayit', password: 'guclu-parola-123' });
+      .send({ username: 'disardan_kayit', password: 'guclu-parola-123', kvkk_accepted: true });
     expect(blockedReg.status).toBe(403);
 
     // Test modunu kapat ve oluşturulan test hesaplarını temizle
@@ -689,5 +696,45 @@ describe('Gelengi API entegrasyon testleri', () => {
       .set('Authorization', `Bearer ${studentToken}`);
     expect(oralAfter.status).toBe(200);
     expect(oralAfter.body.questions.length).toBeGreaterThanOrEqual(beforeCount);
+
+    // Sözlü SM-2 / Anki istatistikleri
+    const oralStatsRes = await request(app)
+      .get('/api/oral/stats?term_id=4')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(oralStatsRes.status).toBe(200);
+    expect(oralStatsRes.body.total).toBeGreaterThan(0);
+    expect(Array.isArray(oralStatsRes.body.upcoming_7d)).toBe(true);
+    expect(oralStatsRes.body.upcoming_7d.length).toBe(7);
+
+    // Sınav tarihi (GC varsayılan 30-31.12.2026 ve moderatör güncelleme yetkisi)
+    const termsRes = await request(app).get('/api/curriculum/terms');
+    expect(termsRes.status).toBe(200);
+    const gcTerm = (termsRes.body.terms as Array<{ id: number; code: string; exam_start_date: string; exam_end_date: string }>).find(
+      (t) => t.code === 'D4-GC'
+    );
+    expect(gcTerm).toBeDefined();
+    expect(gcTerm!.exam_start_date).toBe('2026-12-30');
+    expect(gcTerm!.exam_end_date).toBe('2026-12-31');
+
+    const studentExamForbidden = await request(app)
+      .patch(`/api/curriculum/terms/${gcTerm!.id}/exam-date`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ exam_start_date: '2026-12-25', exam_end_date: '2026-12-26' });
+    expect(studentExamForbidden.status).toBe(403);
+
+    const modToken = await loginAs('demo_mod');
+    const modExamOk = await request(app)
+      .patch(`/api/curriculum/terms/${gcTerm!.id}/exam-date`)
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({ exam_start_date: '2026-12-28', exam_end_date: '2026-12-29' });
+    expect(modExamOk.status).toBe(200);
+    expect(modExamOk.body.term.exam_start_date).toBe('2026-12-28');
+
+    const restoreExam = await request(app)
+      .patch(`/api/curriculum/terms/${gcTerm!.id}/exam-date`)
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({ exam_start_date: '2026-12-30', exam_end_date: '2026-12-31' });
+    expect(restoreExam.status).toBe(200);
+    expect(restoreExam.body.term.exam_end_date).toBe('2026-12-31');
   });
 });
