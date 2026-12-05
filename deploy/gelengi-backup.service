@@ -1,0 +1,10 @@
+[Unit]
+Description=Gelengi SQLite ve Yuklenen Dosyalar Yedeklemesi
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/gelengi
+Environment=DATA_DIR=/opt/gelengi/data
+Environment=BACKUP_DIR=/opt/gelengi/backups
+ExecStart=/opt/gelengi/scripts/backup.sh

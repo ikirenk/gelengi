@@ -1,0 +1,337 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import type { ModuleContext } from '../../types.js';
+import { requireAdmin, requireAuth } from '../../middleware/auth.js';
+import { logAudit } from '../../utils/audit.js';
+
+const termSchema = z.object({
+  code: z.string().trim().min(2).max(24),
+  name: z.string().trim().min(3).max(120),
+  kind: z.enum(['donem', 'staj']),
+  sort_order: z.number().int().min(0).default(0),
+});
+
+const termPatchSchema = termSchema.partial();
+
+const courseSchema = z.object({
+  term_id: z.number().int().positive(),
+  name: z.string().trim().min(2).max(120),
+  color: z.string().trim().regex(/^#[0-9a-fA-F]{6}$/).default('#0F6B5E'),
+  sort_order: z.number().int().min(0).default(0),
+});
+
+const topicSchema = z.object({
+  course_id: z.number().int().positive(),
+  week_number: z.number().int().min(1).max(52).default(1),
+  day_of_week: z.number().int().min(1).max(7).default(1),
+  schedule_order: z.number().int().min(1).default(1),
+  lecture_hours: z.number().int().min(1).max(12).default(2),
+  lesson_date: z.string().trim().default(''),
+  start_time: z.string().trim().default(''),
+  end_time: z.string().trim().default(''),
+  requires_qr: z.boolean().default(true),
+  title: z.string().trim().min(3).max(160),
+  summary: z.string().trim().default(''),
+  super_summary: z.string().trim().default(''),
+  oral_summary: z.string().trim().default(''),
+  oral_super_summary: z.string().trim().default(''),
+  is_high_yield: z.boolean().default(false),
+  high_yield_traps: z.string().trim().default(''),
+});
+
+const deckSchema = z.object({
+  term_id: z.number().int().positive(),
+  course_id: z.number().int().positive().nullable().optional(),
+  name: z.string().trim().min(2).max(120),
+  description: z.string().trim().max(400).default(''),
+});
+
+const toggleAdminSchema = z.object({
+  is_admin: z.boolean(),
+});
+
+export function createAdminRouter({ db }: ModuleContext): Router {
+  const router = Router();
+  router.use(requireAuth, requireAdmin);
+
+  router.get('/overview', (_req, res) => {
+    const counts = {
+      users: (db.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c,
+      terms: (db.prepare('SELECT COUNT(*) AS c FROM terms').get() as { c: number }).c,
+      courses: (db.prepare('SELECT COUNT(*) AS c FROM courses').get() as { c: number }).c,
+      topics: (db.prepare('SELECT COUNT(*) AS c FROM topics').get() as { c: number }).c,
+      flashcards: (db.prepare('SELECT COUNT(*) AS c FROM flashcards').get() as { c: number }).c,
+      pending_proposals: (
+        db.prepare("SELECT COUNT(*) AS c FROM change_requests WHERE status = 'pending'").get() as { c: number }
+      ).c,
+      audio_recordings: (db.prepare('SELECT COUNT(*) AS c FROM audio_recordings').get() as { c: number }).c,
+    };
+    res.json({ counts });
+  });
+
+  router.get('/users', (_req, res) => {
+    const users = db
+      .prepare(
+        `
+        SELECT
+          u.id,
+          u.username,
+          u.selected_term_id,
+          t.name AS selected_term_name,
+          u.created_at
+        FROM users u
+        LEFT JOIN terms t ON t.id = u.selected_term_id
+        ORDER BY u.id ASC
+      `
+      )
+      .all() as Array<{
+      id: number;
+      username: string;
+      selected_term_id: number | null;
+      selected_term_name: string | null;
+      created_at: string;
+    }>;
+
+    const roles = db
+      .prepare(
+        `
+        SELECT ur.user_id, ur.term_id, ur.role, t.name AS term_name
+        FROM user_roles ur
+        LEFT JOIN terms t ON t.id = ur.term_id
+      `
+      )
+      .all() as Array<{ user_id: number; term_id: number | null; role: string; term_name: string | null }>;
+
+    const result = users.map((u) => ({
+      ...u,
+      roles: roles.filter((r) => r.user_id === u.id),
+      isAdmin: roles.some((r) => r.user_id === u.id && r.role === 'admin'),
+    }));
+
+    res.json({ users: result });
+  });
+
+  router.patch('/users/:id/admin', (req, res) => {
+    const userId = Number(req.params.id);
+    const parsed = toggleAdminSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz istek.' });
+    }
+    if (userId === req.user!.id && !parsed.data.is_admin) {
+      return res.status(400).json({ error: 'Kendi yönetici yetkinizi kaldıramazsınız.' });
+    }
+    const target = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
+    if (!target) {
+      return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });
+    }
+
+    if (parsed.data.is_admin) {
+      const has = db.prepare("SELECT id FROM user_roles WHERE user_id = ? AND role = 'admin'").get(userId);
+      if (!has) {
+        db.prepare("INSERT INTO user_roles (user_id, term_id, role) VALUES (?, NULL, 'admin')").run(userId);
+      }
+    } else {
+      db.prepare("DELETE FROM user_roles WHERE user_id = ? AND role = 'admin'").run(userId);
+    }
+
+    logAudit(db, {
+      action: parsed.data.is_admin ? 'admin.grant_admin' : 'admin.revoke_admin',
+      actorId: req.user!.id,
+      actorRole: 'admin',
+      targetType: 'user',
+      targetId: userId,
+    });
+
+    res.json({ ok: true, user_id: userId, is_admin: parsed.data.is_admin });
+  });
+
+  router.delete('/users/:id', (req, res) => {
+    const userId = Number(req.params.id);
+    if (userId === req.user!.id) {
+      return res.status(400).json({ error: 'Kendi hesabınızı buradan silemezsiniz.' });
+    }
+    const info = db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+    if (info.changes === 0) {
+      return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });
+    }
+
+    logAudit(db, {
+      action: 'admin.user_deleted',
+      actorId: req.user!.id,
+      actorRole: 'admin',
+      targetType: 'user',
+      targetId: userId,
+    });
+
+    res.json({ ok: true });
+  });
+
+  router.post('/terms', (req, res) => {
+    const parsed = termSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz dönem/staj.' });
+    }
+    const dup = db.prepare('SELECT id FROM terms WHERE code = ?').get(parsed.data.code);
+    if (dup) {
+      return res.status(409).json({ error: 'Bu kodla başka bir dönem veya staj zaten var.' });
+    }
+    const info = db
+      .prepare('INSERT INTO terms (code, name, kind, sort_order) VALUES (?, ?, ?, ?)')
+      .run(parsed.data.code, parsed.data.name, parsed.data.kind, parsed.data.sort_order);
+
+    const termId = Number(info.lastInsertRowid);
+    logAudit(db, {
+      action: 'admin.term_created',
+      actorId: req.user!.id,
+      actorRole: 'admin',
+      targetType: 'term',
+      targetId: termId,
+    });
+    const term = db.prepare('SELECT * FROM terms WHERE id = ?').get(termId);
+    res.status(201).json({ term });
+  });
+
+  router.patch('/terms/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const parsed = termPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz veri.' });
+    }
+    const existing = db.prepare('SELECT * FROM terms WHERE id = ?').get(id) as
+      | { id: number; code: string; name: string; kind: string; sort_order: number }
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ error: 'Dönem/staj bulunamadı.' });
+    }
+
+    db.prepare('UPDATE terms SET code = ?, name = ?, kind = ?, sort_order = ? WHERE id = ?').run(
+      parsed.data.code ?? existing.code,
+      parsed.data.name ?? existing.name,
+      parsed.data.kind ?? existing.kind,
+      parsed.data.sort_order ?? existing.sort_order,
+      id
+    );
+    const term = db.prepare('SELECT * FROM terms WHERE id = ?').get(id);
+    res.json({ term });
+  });
+
+  router.delete('/terms/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const info = db.prepare('DELETE FROM terms WHERE id = ?').run(id);
+    if (info.changes === 0) {
+      return res.status(404).json({ error: 'Dönem/staj bulunamadı.' });
+    }
+    logAudit(db, {
+      action: 'admin.term_deleted',
+      actorId: req.user!.id,
+      actorRole: 'admin',
+      targetType: 'term',
+      targetId: id,
+    });
+    res.json({ ok: true });
+  });
+
+  router.post('/courses', (req, res) => {
+    const parsed = courseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz ders.' });
+    }
+    const term = db.prepare('SELECT id FROM terms WHERE id = ?').get(parsed.data.term_id);
+    if (!term) {
+      return res.status(404).json({ error: 'Dönem veya staj bulunamadı.' });
+    }
+    const info = db
+      .prepare('INSERT INTO courses (term_id, name, color, sort_order) VALUES (?, ?, ?, ?)')
+      .run(parsed.data.term_id, parsed.data.name, parsed.data.color, parsed.data.sort_order);
+
+    const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(info.lastInsertRowid);
+    res.status(201).json({ course });
+  });
+
+  router.delete('/courses/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const info = db.prepare('DELETE FROM courses WHERE id = ?').run(id);
+    if (info.changes === 0) {
+      return res.status(404).json({ error: 'Ders bulunamadı.' });
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/topics', (req, res) => {
+    const parsed = topicSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz konu.' });
+    }
+    const course = db.prepare('SELECT id FROM courses WHERE id = ?').get(parsed.data.course_id);
+    if (!course) {
+      return res.status(404).json({ error: 'Ders bulunamadı.' });
+    }
+    const info = db
+      .prepare(
+        `
+        INSERT INTO topics (
+          course_id, week_number, day_of_week, schedule_order, lecture_hours,
+          lesson_date, start_time, end_time, requires_qr,
+          title, summary, super_summary, oral_summary, oral_super_summary,
+          is_high_yield, high_yield_traps
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `
+      )
+      .run(
+        parsed.data.course_id,
+        parsed.data.week_number,
+        parsed.data.day_of_week,
+        parsed.data.schedule_order,
+        parsed.data.lecture_hours,
+        parsed.data.lesson_date,
+        parsed.data.start_time,
+        parsed.data.end_time,
+        parsed.data.requires_qr ? 1 : 0,
+        parsed.data.title,
+        parsed.data.summary,
+        parsed.data.super_summary,
+        parsed.data.oral_summary,
+        parsed.data.oral_super_summary,
+        parsed.data.is_high_yield ? 1 : 0,
+        parsed.data.high_yield_traps
+      );
+    const topic = db.prepare('SELECT * FROM topics WHERE id = ?').get(info.lastInsertRowid);
+    res.status(201).json({ topic });
+  });
+
+  router.delete('/topics/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const info = db.prepare('DELETE FROM topics WHERE id = ?').run(id);
+    if (info.changes === 0) {
+      return res.status(404).json({ error: 'Konu bulunamadı.' });
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/decks', (req, res) => {
+    const parsed = deckSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz deste.' });
+    }
+    const term = db.prepare('SELECT id FROM terms WHERE id = ?').get(parsed.data.term_id);
+    if (!term) {
+      return res.status(404).json({ error: 'Dönem/staj bulunamadı.' });
+    }
+    const info = db
+      .prepare('INSERT INTO decks (term_id, course_id, name, description) VALUES (?, ?, ?, ?)')
+      .run(parsed.data.term_id, parsed.data.course_id ?? null, parsed.data.name, parsed.data.description);
+    const deck = db.prepare('SELECT * FROM decks WHERE id = ?').get(info.lastInsertRowid);
+    res.status(201).json({ deck });
+  });
+
+  router.delete('/decks/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const info = db.prepare('DELETE FROM decks WHERE id = ?').run(id);
+    if (info.changes === 0) {
+      return res.status(404).json({ error: 'Deste bulunamadı.' });
+    }
+    res.json({ ok: true });
+  });
+
+  return router;
+}

@@ -1,0 +1,548 @@
+import React, { useEffect, useState } from 'react';
+import { BookPlus, Layers, Plus, ShieldAlert, Trash2, Users } from 'lucide-react';
+import { apiFetch } from '../api';
+import { CsvImportPanel } from '../components/CsvImportPanel';
+import type { Course, Deck, Term, User } from '../types';
+
+interface Props {
+  user: User;
+  onTermsChanged: () => void;
+}
+
+interface AdminOverview {
+  users: number;
+  terms: number;
+  courses: number;
+  topics: number;
+  flashcards: number;
+  pending_proposals: number;
+  audio_recordings: number;
+}
+
+interface AdminUserRow {
+  id: number;
+  username: string;
+  selected_term_id: number | null;
+  selected_term_name: string | null;
+  created_at: string;
+  isAdmin: boolean;
+  roles: Array<{ role: string; term_name: string | null }>;
+}
+
+type AdminTab = 'overview' | 'terms' | 'curriculum' | 'csv' | 'decks' | 'users';
+
+export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
+  const [tab, setTab] = useState<AdminTab>('overview');
+  const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [terms, setTerms] = useState<Term[]>([]);
+  const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [courses, setCourses] = useState<Course[]>([]);
+  const [decks, setDecks] = useState<Deck[]>([]);
+  const [msg, setMsg] = useState('');
+
+  // Formlar
+  const [termCode, setTermCode] = useState('');
+  const [termName, setTermName] = useState('');
+  const [termKind, setTermKind] = useState<'donem' | 'staj'>('staj');
+
+  const [courseTermId, setCourseTermId] = useState<number>(1);
+  const [courseName, setCourseName] = useState('');
+  const [courseColor, setCourseColor] = useState('#0F6B5E');
+
+  const [topicCourseId, setTopicCourseId] = useState<number>(1);
+  const [topicWeek, setTopicWeek] = useState(1);
+  const [topicTitle, setTopicTitle] = useState('');
+  const [topicSummary, setTopicSummary] = useState('');
+  const [topicSuperSummary, setTopicSuperSummary] = useState('');
+  const [topicHighYield, setTopicHighYield] = useState(true);
+
+  const [deckTermId, setDeckTermId] = useState<number>(1);
+  const [deckName, setDeckName] = useState('');
+  const [deckDesc, setDeckDesc] = useState('');
+
+  const loadAll = async () => {
+    const [ov, tRes, uRes, dRes] = await Promise.all([
+      apiFetch<{ counts: AdminOverview }>('/api/admin/overview'),
+      apiFetch<{ terms: Term[] }>('/api/curriculum/terms'),
+      apiFetch<{ users: AdminUserRow[] }>('/api/admin/users'),
+      apiFetch<{ decks: Deck[] }>('/api/flashcards/decks'),
+    ]);
+    setOverview(ov.counts);
+    setTerms(tRes.terms);
+    setUsers(uRes.users);
+    setDecks(dRes.decks);
+
+    if (tRes.terms.length > 0) {
+      const firstId = tRes.terms[0].id;
+      setCourseTermId((prev) => (tRes.terms.some((t) => t.id === prev) ? prev : firstId));
+      setDeckTermId((prev) => (tRes.terms.some((t) => t.id === prev) ? prev : firstId));
+      const allCourses: Course[] = [];
+      for (const t of tRes.terms) {
+        const s = await apiFetch<{ courses: Course[] }>(`/api/curriculum/terms/${t.id}/syllabus`);
+        allCourses.push(...s.courses);
+      }
+      setCourses(allCourses);
+      if (allCourses.length > 0) {
+        setTopicCourseId((prev) => (allCourses.some((c) => c.id === prev) ? prev : allCourses[0].id));
+      }
+    }
+  };
+
+  useEffect(() => {
+    loadAll().catch(() => undefined);
+  }, []);
+
+  const createTerm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg('');
+    try {
+      await apiFetch('/api/admin/terms', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: termCode,
+          name: termName,
+          kind: termKind,
+          sort_order: terms.length + 1,
+        }),
+      });
+      setTermCode('');
+      setTermName('');
+      setMsg('Dönem/staj eklendi.');
+      await loadAll();
+      onTermsChanged();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Eklenemedi.');
+    }
+  };
+
+  const deleteTerm = async (id: number) => {
+    setMsg('');
+    await apiFetch(`/api/admin/terms/${id}`, { method: 'DELETE' });
+    setMsg('Dönem/staj silindi.');
+    await loadAll();
+    onTermsChanged();
+  };
+
+  const createCourse = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg('');
+    await apiFetch('/api/admin/courses', {
+      method: 'POST',
+      body: JSON.stringify({ term_id: courseTermId, name: courseName, color: courseColor }),
+    });
+    setCourseName('');
+    setMsg('Ders eklendi.');
+    await loadAll();
+  };
+
+  const createTopic = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg('');
+    await apiFetch('/api/admin/topics', {
+      method: 'POST',
+      body: JSON.stringify({
+        course_id: topicCourseId,
+        week_number: topicWeek,
+        title: topicTitle,
+        summary: topicSummary,
+        super_summary: topicSuperSummary,
+        is_high_yield: topicHighYield,
+      }),
+    });
+    setTopicTitle('');
+    setTopicSummary('');
+    setTopicSuperSummary('');
+    setMsg('Konu eklendi.');
+    await loadAll();
+  };
+
+  const createDeck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg('');
+    await apiFetch('/api/admin/decks', {
+      method: 'POST',
+      body: JSON.stringify({ term_id: deckTermId, name: deckName, description: deckDesc }),
+    });
+    setDeckName('');
+    setDeckDesc('');
+    setMsg('Deste eklendi.');
+    await loadAll();
+  };
+
+  const deleteDeck = async (id: number) => {
+    await apiFetch(`/api/admin/decks/${id}`, { method: 'DELETE' });
+    await loadAll();
+  };
+
+  const toggleAdmin = async (u: AdminUserRow) => {
+    setMsg('');
+    try {
+      await apiFetch(`/api/admin/users/${u.id}/admin`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_admin: !u.isAdmin }),
+      });
+      await loadAll();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'İşlem başarısız.');
+    }
+  };
+
+  const deleteUser = async (id: number) => {
+    setMsg('');
+    try {
+      await apiFetch(`/api/admin/users/${id}`, { method: 'DELETE' });
+      await loadAll();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Silinemedi.');
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h1 className="flex items-center gap-2 text-xl font-bold">
+          <ShieldAlert className="h-5 w-5 text-clinic-amber" />
+          Admin Yönetim Paneli
+        </h1>
+        <p className="text-xs text-stone-600 dark:text-stone-400">
+          Dönem/stajları, dersleri, konuları, flashcard destelerini ve kullanıcı yetkilerini buradan yönetebilirsin.
+        </p>
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        {(
+          [
+            ['overview', 'Genel Bakış'],
+            ['terms', 'Dönem / Stajlar'],
+            ['curriculum', 'Ders & Konu Ekle'],
+            ['csv', 'CSV İçe Aktar'],
+            ['decks', 'Desteler'],
+            ['users', 'Kullanıcılar'],
+          ] as Array<[AdminTab, string]>
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setTab(id)}
+            className={`rounded-xl px-3.5 py-2 text-xs font-semibold ${
+              tab === id
+                ? 'bg-clinic-teal text-white'
+                : 'border border-stone-200 bg-white dark:border-stone-700 dark:bg-clinic-darkSurface'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {msg && (
+        <div className="rounded-xl bg-emerald-50 px-4 py-2 text-xs font-semibold text-clinic-teal dark:bg-emerald-950/50">
+          {msg}
+        </div>
+      )}
+
+      {tab === 'overview' && overview && (
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {[
+            ['Kullanıcı', overview.users],
+            ['Dönem / Staj', overview.terms],
+            ['Ders', overview.courses],
+            ['Konu', overview.topics],
+            ['Flashcard', overview.flashcards],
+            ['Bekleyen Talep', overview.pending_proposals],
+            ['Ses Kaydı', overview.audio_recordings],
+          ].map(([label, val]) => (
+            <div
+              key={label}
+              className="rounded-2xl border border-stone-200 bg-white p-4 dark:border-stone-800 dark:bg-clinic-darkSurface"
+            >
+              <div className="text-2xl font-bold text-clinic-teal">{val}</div>
+              <div className="text-xs text-stone-500">{label}</div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === 'terms' && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+          <form
+            onSubmit={createTerm}
+            className="space-y-3 rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface"
+          >
+            <h2 className="flex items-center gap-1.5 text-sm font-bold">
+              <Plus className="h-4 w-4 text-clinic-teal" /> Yeni Dönem / Staj
+            </h2>
+            <input
+              required
+              value={termCode}
+              onChange={(e) => setTermCode(e.target.value)}
+              placeholder="Kod (ör. D5-KBB)"
+              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <input
+              required
+              value={termName}
+              onChange={(e) => setTermName(e.target.value)}
+              placeholder="Ad (ör. Dönem 5 — KBB Stajı)"
+              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <select
+              value={termKind}
+              onChange={(e) => setTermKind(e.target.value as 'donem' | 'staj')}
+              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            >
+              <option value="staj">Staj (Sözlü bölümü açık)</option>
+              <option value="donem">Dönem / Kurul (Sözlü kapalı)</option>
+            </select>
+            <button type="submit" className="w-full rounded-xl bg-clinic-teal py-2 text-xs font-semibold text-white">
+              Oluştur
+            </button>
+          </form>
+
+          <div className="space-y-2 lg:col-span-2">
+            {terms.map((t) => (
+              <div
+                key={t.id}
+                className="flex items-center justify-between rounded-2xl border border-stone-200 bg-white px-4 py-3 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface"
+              >
+                <div>
+                  <span className="font-bold">{t.name}</span>
+                  <span className="ml-2 rounded bg-stone-100 px-2 py-0.5 dark:bg-stone-800">{t.code}</span>
+                  <span className="ml-2 rounded bg-amber-100 px-2 py-0.5 font-semibold text-amber-800">
+                    {t.kind === 'staj' ? 'Staj' : 'Dönem'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => deleteTerm(t.id)}
+                  className="rounded p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'curriculum' && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+          <form
+            onSubmit={createCourse}
+            className="space-y-3 rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface"
+          >
+            <h2 className="flex items-center gap-1.5 text-sm font-bold">
+              <BookPlus className="h-4 w-4 text-clinic-teal" /> Yeni Ders Ekle
+            </h2>
+            <select
+              value={courseTermId}
+              onChange={(e) => setCourseTermId(Number(e.target.value))}
+              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            >
+              {terms.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            <input
+              required
+              value={courseName}
+              onChange={(e) => setCourseName(e.target.value)}
+              placeholder="Ders adı (ör. Göğüs Cerrahisi)"
+              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <div className="flex items-center gap-2 text-xs">
+              <span>Renk:</span>
+              <input type="color" value={courseColor} onChange={(e) => setCourseColor(e.target.value)} />
+            </div>
+            <button type="submit" className="w-full rounded-xl bg-clinic-teal py-2 text-xs font-semibold text-white">
+              Dersi Kaydet
+            </button>
+          </form>
+
+          <form
+            onSubmit={createTopic}
+            className="space-y-3 rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface"
+          >
+            <h2 className="text-sm font-bold">Yeni Ders Programı Konusu Ekle</h2>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={topicCourseId}
+                onChange={(e) => setTopicCourseId(Number(e.target.value))}
+                className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+              >
+                {courses.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="number"
+                min={1}
+                value={topicWeek}
+                onChange={(e) => setTopicWeek(Number(e.target.value))}
+                placeholder="Hafta"
+                className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+              />
+            </div>
+            <input
+              required
+              value={topicTitle}
+              onChange={(e) => setTopicTitle(e.target.value)}
+              placeholder="Konu başlığı"
+              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <textarea
+              rows={3}
+              value={topicSummary}
+              onChange={(e) => setTopicSummary(e.target.value)}
+              placeholder="Konu özeti..."
+              className="w-full rounded-xl border border-stone-300 p-2.5 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <textarea
+              rows={2}
+              value={topicSuperSummary}
+              onChange={(e) => setTopicSuperSummary(e.target.value)}
+              placeholder="Süper özet..."
+              className="w-full rounded-xl border border-stone-300 p-2.5 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={topicHighYield}
+                onChange={(e) => setTopicHighYield(e.target.checked)}
+              />
+              High-Yield olarak işaretle
+            </label>
+            <button type="submit" className="w-full rounded-xl bg-clinic-teal py-2 text-xs font-semibold text-white">
+              Konuyu Kaydet
+            </button>
+          </form>
+        </div>
+      )}
+
+      {tab === 'csv' && terms.length > 0 && (
+        <CsvImportPanel
+          terms={terms}
+          defaultTermId={terms[0].id}
+          allowTermSwitch
+          onImported={() => {
+            loadAll().catch(() => undefined);
+          }}
+        />
+      )}
+
+      {tab === 'decks' && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+          <form
+            onSubmit={createDeck}
+            className="space-y-3 rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface"
+          >
+            <h2 className="flex items-center gap-1.5 text-sm font-bold">
+              <Layers className="h-4 w-4 text-clinic-teal" /> Yeni Deste Oluştur
+            </h2>
+            <select
+              value={deckTermId}
+              onChange={(e) => setDeckTermId(Number(e.target.value))}
+              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            >
+              {terms.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            <input
+              required
+              value={deckName}
+              onChange={(e) => setDeckName(e.target.value)}
+              placeholder="Deste adı"
+              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <input
+              value={deckDesc}
+              onChange={(e) => setDeckDesc(e.target.value)}
+              placeholder="Açıklama"
+              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <button type="submit" className="w-full rounded-xl bg-clinic-teal py-2 text-xs font-semibold text-white">
+              Deste Ekle
+            </button>
+          </form>
+
+          <div className="space-y-2 lg:col-span-2">
+            {decks.map((d) => (
+              <div
+                key={d.id}
+                className="flex items-center justify-between rounded-2xl border border-stone-200 bg-white px-4 py-3 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface"
+              >
+                <div>
+                  <span className="font-bold">{d.name}</span>
+                  <span className="ml-2 text-stone-500">
+                    ({d.term_name} — {d.total_cards} kart)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => deleteDeck(d.id)}
+                  className="rounded p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'users' && (
+        <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
+          <h2 className="mb-3 flex items-center gap-1.5 text-sm font-bold">
+            <Users className="h-4 w-4 text-clinic-teal" /> Kayıtlı Kullanıcılar ({users.length})
+          </h2>
+          <div className="space-y-2">
+            {users.map((u) => (
+              <div
+                key={u.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 px-3.5 py-2.5 text-xs dark:border-stone-700"
+              >
+                <div>
+                  <span className="font-bold">{u.username}</span>
+                  <span className="ml-2 text-stone-500">
+                    {u.selected_term_name || 'Dönem/staj seçilmemiş'}
+                  </span>
+                  {u.isAdmin && (
+                    <span className="ml-2 rounded bg-amber-100 px-2 py-0.5 font-semibold text-amber-800">
+                      Admin
+                    </span>
+                  )}
+                </div>
+
+                {u.id !== user.id && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleAdmin(u)}
+                      className="rounded-lg border border-stone-300 px-2.5 py-1 font-semibold hover:bg-stone-50 dark:border-stone-700"
+                    >
+                      {u.isAdmin ? 'Adminliği Kaldır' : 'Admin Yap'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteUser(u.id)}
+                      className="rounded p-1 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

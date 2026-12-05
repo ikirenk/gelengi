@@ -1,0 +1,12 @@
+node_modules/
+dist/
+data/
+backups/
+.env
+*.log
+.DS_Store
+coverage/
+dontuploadtestdata/
+backend/src/scripts/importGenelCerrahi.ts
+.agents/
+Gelengi

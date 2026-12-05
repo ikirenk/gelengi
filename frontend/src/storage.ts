@@ -1,0 +1,148 @@
+import type { TopicStatus, User } from './types';
+
+const ANON_PROGRESS_KEY = 'gelengi_anon_topic_progress';
+const ANON_SM2_KEY = 'gelengi_anon_sm2';
+const ANON_ORAL_SM2_KEY = 'gelengi_anon_oral_sm2';
+const ANON_VOTER_KEY = 'gelengi_anon_voter_id';
+const ANON_TERM_KEY = 'gelengi_anon_selected_term';
+
+export function getAnonSelectedTermId(): number | null {
+  const raw = localStorage.getItem(ANON_TERM_KEY);
+  const num = raw ? Number(raw) : NaN;
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+export function setAnonSelectedTermId(termId: number): void {
+  localStorage.setItem(ANON_TERM_KEY, String(termId));
+}
+
+export function getAnonTopicProgress(): Record<number, TopicStatus> {
+  try {
+    return JSON.parse(localStorage.getItem(ANON_PROGRESS_KEY) || '{}') as Record<number, TopicStatus>;
+  } catch {
+    return {};
+  }
+}
+
+export function setAnonTopicProgress(topicId: number, status: TopicStatus): void {
+  const current = getAnonTopicProgress();
+  current[topicId] = status;
+  localStorage.setItem(ANON_PROGRESS_KEY, JSON.stringify(current));
+}
+
+export interface Sm2State {
+  ease_factor: number;
+  interval_days: number;
+  repetitions: number;
+  due_at: string;
+}
+
+export function getAnonSm2Map(): Record<number, Sm2State> {
+  try {
+    return JSON.parse(localStorage.getItem(ANON_SM2_KEY) || '{}') as Record<number, Sm2State>;
+  } catch {
+    return {};
+  }
+}
+
+export function setAnonSm2State(cardId: number, state: Sm2State): void {
+  const map = getAnonSm2Map();
+  map[cardId] = state;
+  localStorage.setItem(ANON_SM2_KEY, JSON.stringify(map));
+}
+
+export function getAnonOralSm2Map(): Record<number, Sm2State> {
+  try {
+    return JSON.parse(localStorage.getItem(ANON_ORAL_SM2_KEY) || '{}') as Record<number, Sm2State>;
+  } catch {
+    return {};
+  }
+}
+
+export function setAnonOralSm2State(questionId: number, state: Sm2State): void {
+  const map = getAnonOralSm2Map();
+  map[questionId] = state;
+  localStorage.setItem(ANON_ORAL_SM2_KEY, JSON.stringify(map));
+}
+
+export function getAnonVoterKey(): string {
+  let key = localStorage.getItem(ANON_VOTER_KEY);
+  if (!key) {
+    key = `anon-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(ANON_VOTER_KEY, key);
+  }
+  return key;
+}
+
+export function canUserModerateTerm(user: User | null, termId: number | null): boolean {
+  if (!user) return false;
+  if (user.isAdmin) return true;
+  return user.roles.some((r) => r.role === 'moderator' && (r.term_id === null || r.term_id === termId));
+}
+
+export function canUserVerifyTerm(user: User | null, termId: number | null): boolean {
+  if (!user) return false;
+  if (user.isAdmin) return true;
+  return user.roles.some(
+    (r) => (r.role === 'moderator' || r.role === 'qa_checker') && (r.term_id === null || r.term_id === termId)
+  );
+}
+
+export interface QrReminderPrefs {
+  enabled: boolean;
+  leadMinutes: number;
+}
+
+const QR_PREFS_KEY = 'gelengi_qr_prefs';
+const QR_CHECKINS_KEY = 'gelengi_qr_checkins';
+
+export function getQrReminderPrefs(): QrReminderPrefs {
+  try {
+    const raw = JSON.parse(localStorage.getItem(QR_PREFS_KEY) || '{}') as Partial<QrReminderPrefs>;
+    return {
+      enabled: raw.enabled !== false,
+      leadMinutes: typeof raw.leadMinutes === 'number' ? raw.leadMinutes : 5,
+    };
+  } catch {
+    return { enabled: true, leadMinutes: 5 };
+  }
+}
+
+export function saveQrReminderPrefs(prefs: QrReminderPrefs): void {
+  localStorage.setItem(QR_PREFS_KEY, JSON.stringify(prefs));
+  window.dispatchEvent(new Event('gelengi:qr-prefs-changed'));
+}
+
+function todayDateKey(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function isQrCheckedInToday(topicId: number): boolean {
+  try {
+    const map = JSON.parse(localStorage.getItem(QR_CHECKINS_KEY) || '{}') as Record<string, number[]>;
+    const list = map[todayDateKey()] || [];
+    return list.includes(topicId);
+  } catch {
+    return false;
+  }
+}
+
+export function markQrCheckedInToday(topicId: number): void {
+  try {
+    const map = JSON.parse(localStorage.getItem(QR_CHECKINS_KEY) || '{}') as Record<string, number[]>;
+    const today = todayDateKey();
+    const list = map[today] || [];
+    if (!list.includes(topicId)) {
+      map[today] = [...list, topicId];
+    }
+    // Yalnız bugünü tutarak şişmeyi önle
+    localStorage.setItem(QR_CHECKINS_KEY, JSON.stringify({ [today]: map[today] }));
+    window.dispatchEvent(new Event('gelengi:qr-prefs-changed'));
+  } catch {
+    // ignore storage errors
+  }
+}

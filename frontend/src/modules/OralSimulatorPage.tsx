@@ -1,0 +1,816 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Award,
+  BookOpen,
+  BrainCircuit,
+  CheckSquare,
+  Edit3,
+  Eye,
+  Flame,
+  Mic,
+  Plus,
+  RotateCcw,
+  Timer,
+} from 'lucide-react';
+import { apiFetch } from '../api';
+import { MarkdownBlock } from '../components/MarkdownBlock';
+import { getAnonOralSm2Map, setAnonOralSm2State } from '../storage';
+import type { Course, OralQuestion, Term, TopicDetail, TopicListItem, User } from '../types';
+
+interface Props {
+  user: User | null;
+  activeTerm: Term | null;
+  onOpenTopic: (topicId: number) => void;
+}
+
+type OralMode = 'sm2' | 'sim' | 'summaries';
+
+export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic }) => {
+  const [mode, setMode] = useState<OralMode>('sm2');
+  const [courses, setCourses] = useState<Course[]>([]);
+  const [courseFilter, setCourseFilter] = useState<string>('all');
+  const [examiners, setExaminers] = useState<string[]>([]);
+  const [examinerFilter, setExaminerFilter] = useState<string>('all');
+  const [difficulty, setDifficulty] = useState<string>('all');
+  const [questions, setQuestions] = useState<OralQuestion[]>([]);
+
+  // Aralıklı Tekrar (SM-2 / Anki) durumu
+  const [sm2Queue, setSm2Queue] = useState<OralQuestion[]>([]);
+  const [sm2Index, setSm2Index] = useState(0);
+  const [sm2ShowAnswer, setSm2ShowAnswer] = useState(false);
+  const [sm2Notice, setSm2Notice] = useState('');
+
+  // Sınav Simülasyonu durumu
+  const [inSession, setInSession] = useState(false);
+  const [qIndex, setQIndex] = useState(0);
+  const [secondsLeft, setSecondsLeft] = useState(120);
+  const [revealModel, setRevealModel] = useState(false);
+  const [checkedPoints, setCheckedPoints] = useState<Record<number, number[]>>({});
+  const [result, setResult] = useState<{
+    total_expected: number;
+    matched_count: number;
+    percent: number;
+    xp_earned: number;
+  } | null>(null);
+  const [xpTotal, setXpTotal] = useState<number>(() => Number(localStorage.getItem('gelengi_oral_xp') || 0));
+
+  // Sözlü Konu Özetleri durumu
+  const [topics, setTopics] = useState<TopicListItem[]>([]);
+  const [selectedTopicId, setSelectedTopicId] = useState<number | null>(null);
+  const [topicDetail, setTopicDetail] = useState<TopicDetail | null>(null);
+
+  // Sözlü çıkmışı ekleme/düzenleme öneri modalı
+  const [modalMode, setModalMode] = useState<'add' | 'edit' | null>(null);
+  const [formPrompt, setFormPrompt] = useState('');
+  const [formFollowUp, setFormFollowUp] = useState('');
+  const [formPoints, setFormPoints] = useState('');
+  const [formModelAnswer, setFormModelAnswer] = useState('');
+  const [formReason, setFormReason] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const loadSyllabusAndQuestions = async () => {
+    if (!activeTerm || activeTerm.kind !== 'staj') {
+      setQuestions([]);
+      setTopics([]);
+      setCourses([]);
+      return;
+    }
+
+    const params = new URLSearchParams({ term_id: String(activeTerm.id) });
+    if (courseFilter !== 'all') params.set('course_id', courseFilter);
+    if (examinerFilter !== 'all') params.set('examiner', examinerFilter);
+    if (difficulty !== 'all') params.set('difficulty', difficulty);
+
+    const [qRes, sylRes] = await Promise.all([
+      apiFetch<{ questions: OralQuestion[]; examiners?: string[] }>(
+        `/api/oral/questions?${params.toString()}`
+      ),
+      apiFetch<{ courses: Course[]; topics: TopicListItem[] }>(`/api/curriculum/terms/${activeTerm.id}/syllabus`),
+    ]);
+    setQuestions(qRes.questions);
+    setExaminers(qRes.examiners || []);
+    setCourses(sylRes.courses);
+    setTopics(sylRes.topics);
+    setSelectedTopicId((prev) =>
+      prev && sylRes.topics.some((t) => t.id === prev) ? prev : sylRes.topics[0]?.id || null
+    );
+  };
+
+  useEffect(() => {
+    setInSession(false);
+    setSm2Queue([]);
+    setResult(null);
+    loadSyllabusAndQuestions().catch(() => undefined);
+  }, [activeTerm?.id, activeTerm?.kind, courseFilter, examinerFilter, difficulty, user]);
+
+  useEffect(() => {
+    if (!selectedTopicId || mode !== 'summaries') return;
+    apiFetch<{ topic: TopicDetail }>(`/api/curriculum/topics/${selectedTopicId}`)
+      .then((d) => setTopicDetail(d.topic))
+      .catch(() => undefined);
+  }, [selectedTopicId, mode]);
+
+  useEffect(() => {
+    if (!inSession || secondsLeft <= 0) return;
+    const t = setInterval(() => setSecondsLeft((s) => Math.max(0, s - 1)), 1000);
+    return () => clearInterval(t);
+  }, [inSession, secondsLeft]);
+
+  if (!activeTerm || activeTerm.kind !== 'staj') {
+    return (
+      <div className="rounded-2xl border border-stone-200 bg-white p-6 text-sm dark:border-stone-800 dark:bg-clinic-darkSurface">
+        Sözlü bölümü yalnızca Dönem 4 ve Dönem 5 stajları için aktiftir. Üst menüden bir staj seçtiğinizde sözlü simülatörü açılır.
+      </div>
+    );
+  }
+
+  const startSm2Study = async (includeAll: boolean) => {
+    setSm2Notice('');
+    const params = new URLSearchParams({ term_id: String(activeTerm.id) });
+    if (courseFilter !== 'all') params.set('course_id', courseFilter);
+    if (examinerFilter !== 'all') params.set('examiner', examinerFilter);
+    if (includeAll) params.set('includeAll', 'true');
+
+    const res = await apiFetch<{ questions: OralQuestion[] }>(`/api/oral/study?${params.toString()}`);
+    let list = res.questions;
+    if (!user && !includeAll) {
+      const anonMap = getAnonOralSm2Map();
+      const nowIso = new Date().toISOString();
+      list = list.filter((q) => !anonMap[q.id]?.due_at || anonMap[q.id].due_at <= nowIso);
+    }
+
+    if (list.length === 0) {
+      setSm2Notice('Şu an tekrarı gelmiş sözlü sorusu yok. İstersen tüm soruları karışık çalışabilirsin.');
+      return;
+    }
+
+    // Karıştır
+    for (let i = list.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [list[i], list[j]] = [list[j], list[i]];
+    }
+
+    setSm2Queue(list);
+    setSm2Index(0);
+    setSm2ShowAnswer(false);
+  };
+
+  const rateSm2Question = async (q: OralQuestion, quality: 1 | 2 | 3 | 4) => {
+    const anonMap = getAnonOralSm2Map();
+    const prev = anonMap[q.id];
+    const res = await apiFetch<{
+      review: { ease_factor: number; interval_days: number; repetitions: number; due_at: string };
+    }>(`/api/oral/questions/${q.id}/review`, {
+      method: 'POST',
+      body: JSON.stringify({
+        quality,
+        prev_ease: prev?.ease_factor ?? q.ease_factor,
+        prev_interval: prev?.interval_days ?? q.interval_days,
+        prev_reps: prev?.repetitions ?? q.repetitions,
+      }),
+    });
+
+    if (!user) {
+      setAnonOralSm2State(q.id, res.review);
+    }
+
+    setSm2ShowAnswer(false);
+    if (sm2Index + 1 < sm2Queue.length) {
+      setSm2Index((i) => i + 1);
+    } else {
+      setSm2Queue([]);
+      setSm2Notice('Sözlü aralıklı tekrar turu tamamlandı.');
+    }
+  };
+
+  const startSession = () => {
+    if (questions.length === 0) return;
+    setInSession(true);
+    setQIndex(0);
+    setSecondsLeft(120);
+    setRevealModel(false);
+    setCheckedPoints({});
+    setResult(null);
+  };
+
+  const togglePoint = (qId: number, idx: number) => {
+    setCheckedPoints((prev) => {
+      const curr = prev[qId] || [];
+      const next = curr.includes(idx) ? curr.filter((x) => x !== idx) : [...curr, idx];
+      return { ...prev, [qId]: next };
+    });
+  };
+
+  const finishSession = async () => {
+    const answers = questions.slice(0, 10).map((q) => ({
+      question_id: q.id,
+      matched_points: checkedPoints[q.id] || [],
+    }));
+    const res = await apiFetch<{
+      total_expected: number;
+      matched_count: number;
+      percent: number;
+      xp_earned: number;
+    }>('/api/oral/sessions/score', {
+      method: 'POST',
+      body: JSON.stringify({ answers }),
+    });
+    setResult(res);
+    setInSession(false);
+    const nextXp = xpTotal + res.xp_earned;
+    setXpTotal(nextXp);
+    localStorage.setItem('gelengi_oral_xp', String(nextXp));
+  };
+
+  const openAddModal = () => {
+    setModalMode('add');
+    setFormPrompt('');
+    setFormFollowUp('');
+    setFormPoints('');
+    setFormModelAnswer('');
+    setFormReason('');
+    setNotice('');
+  };
+
+  const openEditModal = (q: OralQuestion) => {
+    setModalMode('edit');
+    setFormPrompt(q.prompt);
+    setFormFollowUp(q.follow_up);
+    setFormPoints(q.expected_points.join('\n'));
+    setFormModelAnswer(q.model_answer);
+    setFormReason('');
+    setNotice('');
+  };
+
+  const submitOralProposal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const expected_points = formPoints
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const targetQ = mode === 'sm2' ? sm2Queue[sm2Index] : questions[qIndex];
+    await apiFetch('/api/proposals', {
+      method: 'POST',
+      body: JSON.stringify({
+        target_type: modalMode === 'add' ? 'oral_question_add' : 'oral_question_edit',
+        target_id: modalMode === 'edit' && targetQ ? targetQ.id : null,
+        term_id: activeTerm.id,
+        payload: {
+          prompt: formPrompt,
+          follow_up: formFollowUp,
+          expected_points,
+          model_answer: formModelAnswer,
+          is_high_yield: true,
+        },
+        reason: formReason,
+      }),
+    });
+    setNotice('Sözlü önerisi moderatör onayına gönderildi.');
+    setTimeout(() => setModalMode(null), 900);
+  };
+
+  const simPool = questions.slice(0, 10);
+  const currentQ = simPool[qIndex];
+  const currentSm2 = sm2Queue[sm2Index];
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold">{activeTerm.name} — Sözlü Merkezi</h1>
+          <p className="text-xs text-stone-600 dark:text-stone-400">
+            Sözlü çıkmışlarını Anki benzeri aralıklı tekrarla (SM-2) çöz, süreli sınava gir veya sözlü konu özetlerini oku.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 rounded-xl bg-amber-100 px-3 py-2 text-xs font-bold text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+            <Award className="h-4 w-4" />
+            {xpTotal} XP
+          </span>
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-clinic-teal px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+          >
+            <Plus className="h-4 w-4" />
+            Yeni Sözlü Çıkmışı Öner
+          </button>
+        </div>
+      </div>
+
+      {/* Mod Sekmeleri */}
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => setMode('sm2')}
+          className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold ${
+            mode === 'sm2'
+              ? 'bg-clinic-teal text-white'
+              : 'border border-stone-200 bg-white dark:border-stone-700 dark:bg-clinic-darkSurface'
+          }`}
+        >
+          <BrainCircuit className="h-4 w-4" />
+          Aralıklı Tekrar (SM-2)
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode('sim')}
+          className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold ${
+            mode === 'sim'
+              ? 'bg-clinic-teal text-white'
+              : 'border border-stone-200 bg-white dark:border-stone-700 dark:bg-clinic-darkSurface'
+          }`}
+        >
+          <Mic className="h-4 w-4" />
+          Sınav Simülasyonu
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode('summaries')}
+          className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold ${
+            mode === 'summaries'
+              ? 'bg-clinic-teal text-white'
+              : 'border border-stone-200 bg-white dark:border-stone-700 dark:bg-clinic-darkSurface'
+          }`}
+        >
+          <BookOpen className="h-4 w-4" />
+          Sözlü Konu Özetleri ({topics.length})
+        </button>
+      </div>
+
+      {/* Ders Filtresi (SM-2 ve Simülasyon için) */}
+      {mode !== 'summaries' && !inSession && sm2Queue.length === 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 dark:border-stone-800 dark:bg-clinic-darkSurface">
+          <div className="flex flex-wrap gap-2">
+            <select
+              value={courseFilter}
+              onChange={(e) => {
+                setCourseFilter(e.target.value);
+                setExaminerFilter('all');
+              }}
+              className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            >
+              <option value="all">Tüm Dersler ({questions.length} soru)</option>
+              {courses.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={examinerFilter}
+              onChange={(e) => setExaminerFilter(e.target.value)}
+              className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            >
+              <option value="all">Tüm Hocalar</option>
+              {examiners.map((ex) => (
+                <option key={ex} value={ex}>
+                  {ex}
+                </option>
+              ))}
+            </select>
+
+            {mode === 'sim' && (
+              <select
+                value={difficulty}
+                onChange={(e) => setDifficulty(e.target.value)}
+                className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+              >
+                <option value="all">Tüm Zorluklar</option>
+                <option value="kolay">Kolay</option>
+                <option value="orta">Orta</option>
+                <option value="zor">Zor</option>
+              </select>
+            )}
+          </div>
+
+          {mode === 'sm2' ? (
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => startSm2Study(false)}
+                className="inline-flex items-center gap-2 rounded-xl bg-clinic-teal px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-800"
+              >
+                <BrainCircuit className="h-4 w-4" />
+                Tekrarı Gelenleri Çalış
+              </button>
+              <button
+                type="button"
+                onClick={() => startSm2Study(true)}
+                className="rounded-xl border border-stone-300 px-4 py-2.5 text-xs font-semibold hover:bg-stone-50 dark:border-stone-700"
+              >
+                Tümünü Karışık Çalış
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={simPool.length === 0}
+              onClick={startSession}
+              className="inline-flex items-center gap-2 rounded-xl bg-clinic-amber px-5 py-2.5 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50"
+            >
+              <Mic className="h-4 w-4" />
+              Simülasyonu Başlat ({simPool.length} soru)
+            </button>
+          )}
+        </div>
+      )}
+
+      {sm2Notice && mode === 'sm2' && (
+        <div className="rounded-xl bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-clinic-teal dark:bg-emerald-950/50">
+          {sm2Notice}
+        </div>
+      )}
+
+      {/* SM-2 Kart Ekranı */}
+      {mode === 'sm2' && currentSm2 && (
+        <div className="mx-auto max-w-2xl space-y-4">
+          <div className="flex items-center justify-between text-xs text-stone-500">
+            <span>
+              Soru {sm2Index + 1} / {sm2Queue.length} — {currentSm2.course_name || currentSm2.term_name}
+              {currentSm2.topic_title ? ` / ${currentSm2.topic_title}` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSm2Queue([])}
+              className="font-semibold text-stone-700 hover:underline dark:text-stone-300"
+            >
+              Oturumu Bitir
+            </button>
+          </div>
+
+          <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-sm dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded bg-stone-100 px-2 py-0.5 font-semibold dark:bg-stone-800">
+                  {currentSm2.course_name || 'Sözlü'}
+                </span>
+                {currentSm2.examiner_surname && (
+                  <span className="rounded bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-200">
+                    Soran: {currentSm2.examiner_surname}
+                  </span>
+                )}
+                {currentSm2.topic_id && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenTopic(currentSm2.topic_id!)}
+                    className="inline-flex items-center gap-1 rounded-md border border-stone-200 bg-stone-50 px-2 py-0.5 font-semibold text-clinic-teal hover:border-clinic-teal dark:border-stone-700 dark:bg-stone-800 dark:text-emerald-400"
+                  >
+                    <BookOpen className="h-3 w-3" />
+                    Konu Özetine Git
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => openEditModal(currentSm2)}
+                className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 font-semibold hover:bg-stone-50 dark:border-stone-700"
+              >
+                <Edit3 className="h-3 w-3" />
+                Düzenle Öner
+              </button>
+            </div>
+
+            <h2 className="text-base font-bold leading-snug">{currentSm2.prompt}</h2>
+            {currentSm2.follow_up && (
+              <p className="mt-2 text-xs text-stone-600 dark:text-stone-400">
+                <strong>Ek Soru:</strong> {currentSm2.follow_up}
+              </p>
+            )}
+
+            {!sm2ShowAnswer ? (
+              <button
+                type="button"
+                onClick={() => setSm2ShowAnswer(true)}
+                className="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-clinic-teal py-3 text-sm font-semibold text-white hover:bg-emerald-800"
+              >
+                <Eye className="h-4 w-4" />
+                Model Cevabı Göster
+              </button>
+            ) : (
+              <div className="mt-5 space-y-4 border-t border-stone-200 pt-4 dark:border-stone-700">
+                <div className="rounded-xl bg-emerald-50/70 p-3.5 text-sm dark:bg-emerald-950/30">
+                  <div className="mb-1 text-xs font-bold text-clinic-teal">Model Yanıt</div>
+                  <p className="whitespace-pre-line">{currentSm2.model_answer}</p>
+                </div>
+
+                {currentSm2.expected_points.length > 0 && (
+                  <ul className="list-inside list-disc space-y-1 text-xs text-stone-700 dark:text-stone-300">
+                    {currentSm2.expected_points.map((pt, idx) => (
+                      <li key={idx}>{pt}</li>
+                    ))}
+                  </ul>
+                )}
+
+                <div className="grid grid-cols-4 gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => rateSm2Question(currentSm2, 1)}
+                    className="rounded-xl bg-rose-100 py-2.5 text-xs font-bold text-rose-800 hover:bg-rose-200 dark:bg-rose-950/70 dark:text-rose-200"
+                  >
+                    Tekrar (1g)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => rateSm2Question(currentSm2, 2)}
+                    className="rounded-xl bg-amber-100 py-2.5 text-xs font-bold text-amber-800 hover:bg-amber-200 dark:bg-amber-950/70 dark:text-amber-200"
+                  >
+                    Zor
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => rateSm2Question(currentSm2, 3)}
+                    className="rounded-xl bg-emerald-100 py-2.5 text-xs font-bold text-emerald-800 hover:bg-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-200"
+                  >
+                    İyi
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => rateSm2Question(currentSm2, 4)}
+                    className="rounded-xl bg-sky-100 py-2.5 text-xs font-bold text-sky-800 hover:bg-sky-200 dark:bg-sky-950/70 dark:text-sky-200"
+                  >
+                    Kolay
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Sınav Simülasyonu Ekranı */}
+      {mode === 'sim' && result && (
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5 dark:border-emerald-900 dark:bg-emerald-950/30">
+          <h2 className="text-base font-bold text-clinic-teal">Sözlü Oturumu Tamamlandı</h2>
+          <p className="mt-1 text-sm">
+            {result.total_expected} beklenen noktadan <strong>{result.matched_count}</strong> tanesini yakaladın (%{result.percent}). Kazanılan XP: <strong>+{result.xp_earned}</strong>
+          </p>
+        </div>
+      )}
+
+      {mode === 'sim' && inSession && currentQ && (
+        <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-sm dark:border-stone-800 dark:bg-clinic-darkSurface">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-clinic-teal">
+                Soru {qIndex + 1} / {simPool.length}
+              </span>
+              <span className="rounded bg-stone-100 px-2 py-0.5 dark:bg-stone-800">
+                {currentQ.course_name || currentQ.term_name}
+              </span>
+              {currentQ.examiner_surname && (
+                <span className="rounded bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-200">
+                  Soran: {currentQ.examiner_surname}
+                </span>
+              )}
+              {currentQ.topic_id && (
+                <button
+                  type="button"
+                  onClick={() => onOpenTopic(currentQ.topic_id!)}
+                  className="inline-flex items-center gap-1 rounded-md border border-stone-200 bg-stone-50 px-2 py-0.5 font-semibold text-clinic-teal hover:border-clinic-teal dark:border-stone-700 dark:bg-stone-800 dark:text-emerald-400"
+                >
+                  <BookOpen className="h-3 w-3" />
+                  {currentQ.topic_title ? `${currentQ.topic_title} · Konu Özetine Git` : 'Konu Özetine Git'}
+                </button>
+              )}
+              {currentQ.is_high_yield === 1 && (
+                <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-0.5 font-semibold text-amber-800">
+                  <Flame className="h-3 w-3" /> High-Yield
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-3">
+              <span className="inline-flex items-center gap-1 font-mono font-bold text-clinic-amber">
+                <Timer className="h-4 w-4" />
+                {Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')}
+              </span>
+              <button
+                type="button"
+                onClick={() => openEditModal(currentQ)}
+                className="inline-flex items-center gap-1 rounded-lg border border-stone-300 px-2.5 py-1 font-semibold hover:bg-stone-50 dark:border-stone-700"
+              >
+                <Edit3 className="h-3 w-3" />
+                Soruyu Düzenle Öner
+              </button>
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-stone-50 p-4 dark:bg-stone-900">
+            <div className="text-xs font-bold uppercase text-stone-500">Sözlü Sorusu</div>
+            <p className="mt-1 text-base font-semibold leading-relaxed">{currentQ.prompt}</p>
+            {currentQ.follow_up && (
+              <p className="mt-3 border-t border-stone-200 pt-2 text-sm text-stone-700 dark:border-stone-700 dark:text-stone-300">
+                <strong>Takip Sorusu:</strong> {currentQ.follow_up}
+              </p>
+            )}
+          </div>
+
+          {!revealModel ? (
+            <button
+              type="button"
+              onClick={() => setRevealModel(true)}
+              className="mt-4 w-full rounded-xl bg-clinic-teal py-2.5 text-sm font-semibold text-white hover:bg-emerald-800"
+            >
+              Cevabımı Verdim — Beklenen Maddeleri Aç
+            </button>
+          ) : (
+            <div className="mt-4 space-y-4">
+              {currentQ.expected_points.length > 0 && (
+                <div>
+                  <div className="mb-2 flex items-center gap-1.5 text-xs font-bold text-stone-600 dark:text-stone-400">
+                    <CheckSquare className="h-4 w-4 text-clinic-teal" />
+                    Hangilerini eksiksiz söyledin? (İşaretle)
+                  </div>
+                  <div className="space-y-2">
+                    {currentQ.expected_points.map((pt, idx) => {
+                      const checked = (checkedPoints[currentQ.id] || []).includes(idx);
+                      return (
+                        <label
+                          key={idx}
+                          className={`flex cursor-pointer items-center gap-2.5 rounded-xl border p-2.5 text-sm ${
+                            checked
+                              ? 'border-clinic-teal bg-emerald-50/70 dark:bg-emerald-950/30'
+                              : 'border-stone-200 dark:border-stone-700'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => togglePoint(currentQ.id, idx)}
+                            className="h-4 w-4 accent-clinic-teal"
+                          />
+                          <span>{pt}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 text-sm dark:border-emerald-900 dark:bg-emerald-950/20">
+                <div className="mb-1 text-xs font-bold text-clinic-teal">Model Yanıt</div>
+                <p className="whitespace-pre-line">{currentQ.model_answer}</p>
+              </div>
+
+              <div className="flex justify-between">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInSession(false);
+                    setRevealModel(false);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl border border-stone-300 px-3 py-2 text-xs font-semibold dark:border-stone-700"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Vazgeç
+                </button>
+                {qIndex + 1 < simPool.length ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQIndex((i) => i + 1);
+                      setRevealModel(false);
+                      setSecondsLeft(120);
+                    }}
+                    className="rounded-xl bg-clinic-teal px-5 py-2 text-xs font-semibold text-white"
+                  >
+                    Sonraki Soru
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={finishSession}
+                    className="rounded-xl bg-clinic-amber px-5 py-2 text-xs font-bold text-white"
+                  >
+                    Puanı Hesapla ve Bitir
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sözlü Konu Özetleri Sekmesi */}
+      {mode === 'summaries' && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+          <div className="space-y-1.5 rounded-2xl border border-stone-200 bg-white p-3 lg:col-span-1 dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div className="px-2 py-1 text-xs font-bold text-stone-500">Sözlü Konu Modülleri</div>
+            {topics.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setSelectedTopicId(t.id)}
+                className={`block w-full rounded-xl px-3 py-2 text-left text-xs font-semibold transition ${
+                  selectedTopicId === t.id
+                    ? 'bg-clinic-teal text-white'
+                    : 'hover:bg-stone-100 dark:hover:bg-stone-800'
+                }`}
+              >
+                {t.title}
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-4 lg:col-span-2">
+            {topicDetail ? (
+              <>
+                <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-5 dark:border-amber-900 dark:bg-amber-950/30">
+                  <h2 className="mb-2 text-sm font-bold text-amber-900 dark:text-amber-300">
+                    {topicDetail.title} — High-Yield Sözlü Özeti
+                  </h2>
+                  <MarkdownBlock
+                    content={topicDetail.oral_super_summary || 'Bu konu için sözlü özeti henüz eklenmemiş.'}
+                  />
+                </div>
+                <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
+                  <h2 className="mb-2 text-sm font-bold text-clinic-teal">
+                    {topicDetail.title} — Normal Sözlü Özeti
+                  </h2>
+                  <MarkdownBlock
+                    content={topicDetail.oral_summary || 'Bu konu için normal sözlü özeti henüz eklenmemiş.'}
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="rounded-2xl border border-stone-200 bg-white p-6 text-xs text-stone-500 dark:border-stone-800 dark:bg-clinic-darkSurface">
+                Okumak için soldan bir konu seçin.
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {modalMode && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <form
+            onSubmit={submitOralProposal}
+            className="w-full max-w-xl space-y-3 rounded-2xl border border-stone-200 bg-white p-6 dark:border-stone-700 dark:bg-clinic-darkSurface"
+          >
+            <h3 className="text-base font-bold">
+              {modalMode === 'add' ? 'Yeni Sözlü Çıkmışı Öner' : 'Sözlü Sorusunu Düzenleme Öner'}
+            </h3>
+            <p className="text-xs text-stone-500">
+              Staj: {activeTerm.name}. Önerin moderatör onayladıktan sonra sözlü bankasına eklenir/güncellenir.
+            </p>
+            <textarea
+              required
+              rows={3}
+              value={formPrompt}
+              onChange={(e) => setFormPrompt(e.target.value)}
+              placeholder="Sözlü sorusu..."
+              className="w-full rounded-xl border border-stone-300 p-2.5 text-sm dark:border-stone-700 dark:bg-stone-900"
+            />
+            <input
+              value={formFollowUp}
+              onChange={(e) => setFormFollowUp(e.target.value)}
+              placeholder="Takip sorusu (opsiyonel)"
+              className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <textarea
+              rows={3}
+              value={formPoints}
+              onChange={(e) => setFormPoints(e.target.value)}
+              placeholder="Beklenen anahtar maddeler (her satıra 1 madde)"
+              className="w-full rounded-xl border border-stone-300 p-2.5 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <textarea
+              required
+              rows={2}
+              value={formModelAnswer}
+              onChange={(e) => setFormModelAnswer(e.target.value)}
+              placeholder="Model cevap özeti"
+              className="w-full rounded-xl border border-stone-300 p-2.5 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            <input
+              value={formReason}
+              onChange={(e) => setFormReason(e.target.value)}
+              placeholder="Not / kaynak gerekçesi"
+              className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+            />
+            {notice && <p className="text-xs font-semibold text-clinic-teal">{notice}</p>}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setModalMode(null)}
+                className="rounded-xl border border-stone-300 px-4 py-2 text-xs font-semibold dark:border-stone-700"
+              >
+                Kapat
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-clinic-teal px-4 py-2 text-xs font-semibold text-white"
+              >
+                Onaya Gönder
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

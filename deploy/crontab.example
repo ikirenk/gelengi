@@ -1,0 +1,2 @@
+# Her gece 03:15'te Gelengi veritabanı ve ses dosyalarını yedekler
+15 3 * * * cd /opt/gelengi && DATA_DIR=/opt/gelengi/data BACKUP_DIR=/opt/gelengi/backups /opt/gelengi/scripts/backup.sh >> /var/log/gelengi-backup.log 2>&1

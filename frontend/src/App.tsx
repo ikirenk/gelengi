@@ -1,0 +1,360 @@
+import React, { useEffect, useState } from 'react';
+import {
+  BookOpen,
+  BrainCircuit,
+  ClipboardList,
+  Flame,
+  Home,
+  Lightbulb,
+  LogIn,
+  LogOut,
+  Mic,
+  Moon,
+  Shield,
+  ShieldAlert,
+  Smartphone,
+  Sun,
+} from 'lucide-react';
+import { apiFetch, setStoredToken } from './api';
+import { AuthModal } from './components/AuthModal';
+import { AccountModal } from './components/AccountModal';
+import { InstallPrompt } from './components/InstallPrompt';
+import { QrReminderBar } from './components/QrReminderBar';
+import {
+  ONBOARDED_KEY,
+  WelcomeModal,
+  type BeforeInstallPromptEvent,
+} from './components/WelcomeModal';
+import { getAnonSelectedTermId, setAnonSelectedTermId } from './storage';
+import { DashboardPage, type NavTab } from './modules/DashboardPage';
+import { SyllabusPage } from './modules/SyllabusPage';
+import { TopicDetailPage } from './modules/TopicDetailPage';
+import { FlashcardsPage } from './modules/FlashcardsPage';
+import { OralSimulatorPage } from './modules/OralSimulatorPage';
+import { HighYieldPage } from './modules/HighYieldPage';
+import { HarvestPage } from './modules/HarvestPage';
+import { FeaturesPage } from './modules/FeaturesPage';
+import { ModerationPage } from './modules/ModerationPage';
+import { AdminPage } from './modules/AdminPage';
+import type { Term, User } from './types';
+
+export function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [terms, setTerms] = useState<Term[]>([]);
+  const [anonTermId, setAnonTermId] = useState<number | null>(() => getAnonSelectedTermId());
+  const [tab, setTab] = useState<NavTab>('dashboard');
+  const [activeTopicId, setActiveTopicId] = useState<number | null>(null);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [welcomeOpen, setWelcomeOpen] = useState(false);
+  const [welcomeFocus, setWelcomeFocus] = useState<'auth' | 'install'>('auth');
+  const [authChecked, setAuthChecked] = useState(false);
+  const [deferredInstallPrompt, setDeferredInstallPrompt] =
+    useState<BeforeInstallPromptEvent | null>(null);
+  const [dark, setDark] = useState(() => localStorage.getItem('gelengi_theme') === 'dark');
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', dark);
+    localStorage.setItem('gelengi_theme', dark ? 'dark' : 'light');
+  }, [dark]);
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    return () => window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+  }, []);
+
+  const loadTerms = async () => {
+    const d = await apiFetch<{ terms: Term[] }>('/api/curriculum/terms');
+    setTerms(d.terms);
+  };
+
+  useEffect(() => {
+    loadTerms().catch(() => undefined);
+    apiFetch<{ user: User | null; token?: string }>('/api/auth/me')
+      .then((res) => {
+        setUser(res.user);
+        if (res.user && res.token) {
+          setStoredToken(res.token);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => setAuthChecked(true));
+  }, []);
+
+  useEffect(() => {
+    if (!authChecked) return;
+    if (!user && localStorage.getItem(ONBOARDED_KEY) !== '1') {
+      setWelcomeFocus('auth');
+      setWelcomeOpen(true);
+    }
+  }, [authChecked, user]);
+
+  const activeTermId =
+    (user?.selected_term_id && terms.some((t) => t.id === user.selected_term_id)
+      ? user.selected_term_id
+      : null) ??
+    (anonTermId && terms.some((t) => t.id === anonTermId) ? anonTermId : null) ??
+    terms.find((t) => t.code === 'D4-GC')?.id ??
+    terms[0]?.id ??
+    null;
+
+  const activeTerm = terms.find((t) => t.id === activeTermId) || null;
+  const isStaj = activeTerm?.kind === 'staj';
+
+  // Dönem seçiliyken sözlü sekmesindeyse ana sayfaya al
+  useEffect(() => {
+    if (tab === 'oral' && activeTerm && activeTerm.kind !== 'staj') {
+      setTab('dashboard');
+    }
+    if (tab === 'admin' && !user?.isAdmin) {
+      setTab('dashboard');
+    }
+  }, [tab, activeTerm?.id, activeTerm?.kind, user?.isAdmin]);
+
+  const handleSelectTerm = async (termId: number) => {
+    if (user) {
+      const res = await apiFetch<{ user: User }>('/api/auth/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({ selected_term_id: termId }),
+      });
+      setUser(res.user);
+    } else {
+      setAnonSelectedTermId(termId);
+      setAnonTermId(termId);
+    }
+    setActiveTopicId(null);
+  };
+
+  const logout = async () => {
+    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
+    setStoredToken(null);
+    setUser(null);
+    setActiveTopicId(null);
+  };
+
+  const openTopic = (topicId: number) => {
+    setActiveTopicId(topicId);
+    setTab('syllabus');
+  };
+
+  const selectTab = (next: NavTab) => {
+    setActiveTopicId(null);
+    setTab(next);
+  };
+
+  const navItems: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'dashboard', label: 'Ana Sayfa', icon: Home },
+    { id: 'syllabus', label: 'Ders Programı', icon: BookOpen },
+    { id: 'flashcards', label: 'Flashcard', icon: BrainCircuit },
+    ...(isStaj ? [{ id: 'oral' as NavTab, label: 'Sözlü', icon: Mic }] : []),
+    { id: 'highyield', label: 'High-Yield', icon: Flame },
+    { id: 'harvest', label: 'Soru Toplama', icon: ClipboardList },
+    { id: 'features', label: 'Talepler', icon: Lightbulb },
+    { id: 'moderation', label: 'Moderasyon', icon: Shield },
+    ...(user?.isAdmin ? [{ id: 'admin' as NavTab, label: 'Admin', icon: ShieldAlert }] : []),
+  ];
+
+  return (
+    <div className="min-h-screen bg-clinic-bg text-stone-900 dark:bg-clinic-darkBg dark:text-stone-100">
+      {/* Üst Çubuk */}
+      <header className="sticky top-0 z-30 border-b border-stone-200 bg-white/90 backdrop-blur dark:border-stone-800 dark:bg-clinic-darkSurface/90">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-2.5">
+          <button
+            type="button"
+            onClick={() => selectTab('dashboard')}
+            className="flex items-center gap-2.5 text-left"
+          >
+            <img src="/logo.svg" alt="Gelengi" className="h-9 w-9 rounded-xl" />
+            <div>
+              <span className="block text-base font-extrabold tracking-tight text-clinic-teal dark:text-emerald-400">
+                Gelengi
+              </span>
+              <span className="block text-[11px] text-stone-500">Tıp Çalışma Platformu</span>
+            </div>
+          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setWelcomeFocus('install');
+                setWelcomeOpen(true);
+              }}
+              title="Uygulamayı ana ekrana ekleme adımları"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-stone-200 px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:border-clinic-teal hover:bg-stone-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+            >
+              <Smartphone className="h-3.5 w-3.5 text-clinic-teal" />
+              <span className="hidden sm:inline">Ana Ekrana Ekle</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDark((d) => !d)}
+              aria-label="Tema değiştir"
+              className="rounded-xl border border-stone-200 p-2 hover:bg-stone-100 dark:border-stone-700 dark:hover:bg-stone-800"
+            >
+              {dark ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-stone-600" />}
+            </button>
+
+            {user ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAccountOpen(true)}
+                  className="inline-block max-w-[96px] truncate rounded-xl bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-clinic-teal hover:bg-emerald-100 sm:max-w-none sm:px-3 dark:bg-emerald-950/60 dark:text-emerald-300"
+                  title="Hesap ve Dönem / Staj Ayarları"
+                >
+                  {user.username}
+                </button>
+                <button
+                  type="button"
+                  onClick={logout}
+                  className="inline-flex items-center gap-1 rounded-xl border border-stone-200 px-3 py-1.5 text-xs font-semibold hover:bg-stone-100 dark:border-stone-700 dark:hover:bg-stone-800"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Çıkış
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAuthOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-clinic-teal px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                Giriş / Hesap
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <div className="mx-auto flex max-w-7xl gap-6 px-4 pb-24 pt-5 lg:pb-8">
+        {/* Masaüstü Yan Menü */}
+        <aside className="hidden w-56 shrink-0 lg:block">
+          <nav className="sticky top-20 space-y-1 rounded-2xl border border-stone-200 bg-white p-2 dark:border-stone-800 dark:bg-clinic-darkSurface">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => selectTab(item.id)}
+                  className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+                    active
+                      ? 'bg-clinic-teal text-white'
+                      : 'text-stone-700 hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-stone-800'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+        </aside>
+
+        {/* Ana İçerik */}
+        <main className="min-w-0 flex-1">
+          <InstallPrompt />
+          <QrReminderBar activeTerm={activeTerm} />
+
+          {tab === 'dashboard' && (
+            <DashboardPage
+              user={user}
+              activeTerm={activeTerm}
+              onNavigate={selectTab}
+              onOpenTopic={openTopic}
+              onChangeTerm={() => setAccountOpen(true)}
+            />
+          )}
+          {tab === 'syllabus' && !activeTopicId && (
+            <SyllabusPage user={user} activeTerm={activeTerm} onOpenTopic={openTopic} />
+          )}
+          {tab === 'syllabus' && activeTopicId && (
+            <TopicDetailPage
+              topicId={activeTopicId}
+              user={user}
+              onBack={() => setActiveTopicId(null)}
+            />
+          )}
+          {tab === 'flashcards' && (
+            <FlashcardsPage user={user} activeTerm={activeTerm} onOpenTopic={openTopic} />
+          )}
+          {tab === 'oral' && (
+            <OralSimulatorPage user={user} activeTerm={activeTerm} onOpenTopic={openTopic} />
+          )}
+          {tab === 'highyield' && <HighYieldPage activeTerm={activeTerm} onOpenTopic={openTopic} />}
+          {tab === 'harvest' && <HarvestPage user={user} activeTerm={activeTerm} />}
+          {tab === 'features' && <FeaturesPage user={user} />}
+          {tab === 'moderation' && <ModerationPage user={user} activeTerm={activeTerm} />}
+          {tab === 'admin' && user?.isAdmin && (
+            <AdminPage user={user} onTermsChanged={() => loadTerms().catch(() => undefined)} />
+          )}
+        </main>
+      </div>
+
+      {/* Mobil Alt Navigasyon */}
+      <nav className="safe-bottom fixed inset-x-0 bottom-0 z-30 flex overflow-x-auto border-t border-stone-200 bg-white px-2 py-1.5 lg:hidden dark:border-stone-800 dark:bg-clinic-darkSurface">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => selectTab(item.id)}
+              className={`flex min-w-[68px] flex-1 flex-col items-center gap-0.5 rounded-xl py-1 text-[10px] font-semibold ${
+                active ? 'text-clinic-teal dark:text-emerald-400' : 'text-stone-500'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span className="truncate">{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <AuthModal
+        open={authOpen}
+        onClose={() => setAuthOpen(false)}
+        onAuthenticated={(u) => {
+          setUser(u);
+          setActiveTopicId(null);
+        }}
+      />
+
+      <AccountModal
+        open={accountOpen}
+        onClose={() => setAccountOpen(false)}
+        user={user}
+        terms={terms}
+        activeTermId={activeTermId}
+        onSelectTerm={handleSelectTerm}
+        onOpenAuth={() => setAuthOpen(true)}
+      />
+
+      <WelcomeModal
+        open={welcomeOpen}
+        onClose={() => setWelcomeOpen(false)}
+        user={user}
+        terms={terms}
+        activeTermId={activeTermId}
+        onSelectTerm={handleSelectTerm}
+        onAuthenticated={(u) => {
+          setUser(u);
+          setActiveTopicId(null);
+        }}
+        deferredPrompt={deferredInstallPrompt}
+        onInstallAccepted={() => setDeferredInstallPrompt(null)}
+        initialFocus={welcomeFocus}
+      />
+    </div>
+  );
+}
+export default App;

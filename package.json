@@ -1,0 +1,13 @@
+{
+  "name": "gelengi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Gelengi — Tıp öğrencileri için modüler ders notu, çıkmış kontrolü, flashcard ve sözlü simülatörü PWA uygulaması",
+  "scripts": {
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build && npm --prefix backend run build",
+    "start": "NODE_ENV=production npm --prefix backend start",
+    "test": "npm --prefix backend test"
+  }
+}

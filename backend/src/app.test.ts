@@ -1,0 +1,534 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createApp } from './app.js';
+import type { AppConfig } from './config.js';
+import { parseExamPeriod } from './utils/examPeriod.js';
+
+let tmpDir: string;
+let app: ReturnType<typeof createApp>['app'];
+let db: ReturnType<typeof createApp>['db'];
+
+beforeAll(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelengi-test-'));
+  const config: AppConfig = {
+    port: 0,
+    dataDir: tmpDir,
+    dbPath: path.join(tmpDir, 'test.sqlite'),
+    audioDir: path.join(tmpDir, 'uploads', 'audio'),
+    sessionSecret: 'test-session-secret-only',
+    logRetentionDays: 90,
+    seedDemoData: true,
+    transcriptionProvider: 'mock',
+    openAiApiKey: '',
+    localWhisperUrl: '',
+    corsOrigin: '*',
+    nodeEnv: 'test',
+  };
+  const instance = createApp(config);
+  app = instance.app;
+  db = instance.db;
+});
+
+afterAll(() => {
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+async function loginAs(username: string, password = 'gelengi-demo-123'): Promise<string> {
+  const res = await request(app).post('/api/auth/login').send({ username, password });
+  expect(res.status).toBe(200);
+  return res.body.token as string;
+}
+
+describe('Gelengi API entegrasyon testleri', () => {
+  it('yalnızca kullanıcı adı ve şifre ile kayıt ve giriş yapar, scrypt hash saklar ve /me oturumu yeniler', async () => {
+    const reg = await request(app)
+      .post('/api/auth/register')
+      .send({ username: 'yeni_hekim', password: 'guvenli-sifre-99' });
+
+    expect(reg.status).toBe(201);
+    expect(reg.body.user.username).toBe('yeni_hekim');
+    expect(reg.body.token).toBeTruthy();
+
+    const row = db
+      .prepare('SELECT password_hash FROM users WHERE username = ?')
+      .get('yeni_hekim') as { password_hash: string };
+    expect(row.password_hash.startsWith('scrypt:')).toBe(true);
+    expect(row.password_hash).not.toContain('guvenli-sifre-99');
+
+    const me = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${reg.body.token}`);
+    expect(me.status).toBe(200);
+    expect(me.body.user.username).toBe('yeni_hekim');
+    expect(me.body.token).toBeTruthy();
+  });
+
+  it('her dönem için en fazla 1 moderatör ve farklı en fazla 3 çıkmış kontrol ekibi kuralını uygular', async () => {
+    const adminToken = await loginAs('demo_admin');
+
+    // Term 1 (Dönem 1 — Komite 1): demo_mod zaten moderatör -> ikinci moderatör atanamaz
+    const dupMod = await request(app)
+      .post('/api/moderation/terms/1/team')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ username: 'demo_qa1', role: 'moderator' });
+    expect(dupMod.status).toBe(409);
+
+    // demo_mod aynı dönem 1'de qa_checker olamaz
+    const samePerson = await request(app)
+      .post('/api/moderation/terms/1/team')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ username: 'demo_mod', role: 'qa_checker' });
+    expect(samePerson.status).toBe(409);
+
+    // Dönem 1'e 3 adet QA eklenebilir, 4. reddedilir
+    const u1 = await request(app).post('/api/auth/register').send({ username: 'qa_test_a', password: 'password123' });
+    const u2 = await request(app).post('/api/auth/register').send({ username: 'qa_test_b', password: 'password123' });
+    const u3 = await request(app).post('/api/auth/register').send({ username: 'qa_test_c', password: 'password123' });
+    const u4 = await request(app).post('/api/auth/register').send({ username: 'qa_test_d', password: 'password123' });
+
+    for (const uname of [u1.body.user.username, u2.body.user.username, u3.body.user.username]) {
+      const r = await request(app)
+        .post('/api/moderation/terms/1/team')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ username: uname, role: 'qa_checker' });
+      expect(r.status).toBe(201);
+    }
+
+    const fourthQa = await request(app)
+      .post('/api/moderation/terms/1/team')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ username: u4.body.user.username, role: 'qa_checker' });
+    expect(fourthQa.status).toBe(409);
+  });
+
+  it('anonim kullanıcı not ekleme talebi gönderir, moderatör onaylayınca konu güncellenir', async () => {
+    const newSummary = 'Güncel apendektomi ve plastron izlem kriterleri eklendi.';
+    const propRes = await request(app)
+      .post('/api/proposals')
+      .send({
+        target_type: 'topic_super_summary',
+        target_id: 1,
+        term_id: 4, // Dönem 4 — Genel Cerrahi Stajı
+        payload: { content: newSummary },
+        reason: 'Süre bilgisi netleştirildi',
+      });
+    expect(propRes.status).toBe(201);
+    const propId = propRes.body.proposal.id;
+
+    // Öğrenci onaylayamaz
+    const studentToken = await loginAs('demo_ogrenci');
+    const forbidden = await request(app)
+      .post(`/api/proposals/${propId}/review`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ decision: 'approved' });
+    expect(forbidden.status).toBe(403);
+
+    // Moderatör onaylar
+    const modToken = await loginAs('demo_mod');
+    const approve = await request(app)
+      .post(`/api/proposals/${propId}/review`)
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({ decision: 'approved', review_note: 'Uygun' });
+    expect(approve.status).toBe(200);
+    expect(approve.body.proposal.status).toBe('approved');
+
+    const topicRes = await request(app).get('/api/curriculum/topics/1');
+    expect(topicRes.body.topic.super_summary).toBe(newSummary);
+  });
+
+  it('çıkmış flashcard cevap kontrolü, deste değiştirme, SM-2 tekrar ve dışa aktarma çalışır', async () => {
+    const qaToken = await loginAs('demo_qa1');
+    const modToken = await loginAs('demo_mod');
+    const adminToken = await loginAs('demo_admin');
+
+    // İkinci bir deste oluştur ki deste değiştirme test edilsin
+    const newDeck = await request(app)
+      .post('/api/admin/decks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ term_id: 4, name: 'Yedek Deste', description: 'Test taşıma destesi' });
+    expect(newDeck.status).toBe(201);
+    const targetDeckId = newDeck.body.deck.id;
+
+    // Genel Cerrahi (term_id=4, deck_id=1) içindeki 1 numaralı kartı qa1 kontrol eder
+    const verifyRes = await request(app)
+      .patch('/api/flashcards/cards/1/verify')
+      .set('Authorization', `Bearer ${qaToken}`)
+      .send({ answer_status: 'verified', verification_note: 'Ders notu ile teyit edildi' });
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.body.card.answer_status).toBe('verified');
+
+    // Moderatör kartın destesini değiştirebilir
+    const moveRes = await request(app)
+      .patch('/api/flashcards/cards/1/move')
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({ target_deck_id: targetDeckId });
+    expect(moveRes.status).toBe(200);
+    expect(moveRes.body.card.deck_id).toBe(targetDeckId);
+
+    // Geri al (deste 1)
+    await request(app)
+      .patch('/api/flashcards/cards/1/move')
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({ target_deck_id: 1 });
+
+    // SM-2 tekrar kaydı
+    const studentToken = await loginAs('demo_ogrenci');
+    const revRes = await request(app)
+      .post('/api/flashcards/cards/1/review')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ quality: 3 });
+    expect(revRes.status).toBe(200);
+    expect(revRes.body.review.repetitions).toBe(1);
+    expect(revRes.body.review.interval_days).toBe(1);
+
+    // Dışa aktarma (Anki TSV, JSON, CSV, MD)
+    const tsvRes = await request(app)
+      .get('/api/flashcards/export?format=anki_tsv')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(tsvRes.status).toBe(200);
+    expect(tsvRes.text).toContain('#separator:tab');
+    expect(tsvRes.text).toContain('Gelengi SM-2:');
+
+    const jsonRes = await request(app)
+      .get('/api/flashcards/export?format=json')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.body.count).toBeGreaterThan(0);
+
+    const csvRes = await request(app).get('/api/flashcards/export?format=csv');
+    expect(csvRes.status).toBe(200);
+    expect(csvRes.text).toContain('ease_factor');
+
+    const mdRes = await request(app).get('/api/flashcards/export?format=md');
+    expect(mdRes.status).toBe(200);
+    expect(mdRes.text).toContain('# Gelengi Flashcard');
+  });
+
+  it('sınav sonrası soru toplama benzerlik gruplarını oluşturur ve flashcarda dönüştürür', async () => {
+    const addRes = await request(app)
+      .post('/api/harvest/sessions/1/questions')
+      .send({
+        stem: 'Akut apandisit şüphesi olan 24 haftalık gebede ilk tercih görüntüleme hangisidir?',
+        options: ['Ultrasonografi', 'BT'],
+        answer_hint: 'Ultrasonografi (USG)',
+      });
+    expect(addRes.status).toBe(201);
+    const qId = addRes.body.question.id;
+
+    const listRes = await request(app).get('/api/harvest/sessions/1/questions');
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.clusters.length).toBeGreaterThan(0);
+
+    const qaToken = await loginAs('demo_qa1');
+    const promoteRes = await request(app)
+      .post(`/api/harvest/questions/${qId}/promote`)
+      .set('Authorization', `Bearer ${qaToken}`)
+      .send({ is_high_yield: true });
+    expect(promoteRes.status).toBe(201);
+    expect(promoteRes.body.flashcard.source_type).toBe('cikmis');
+    expect(promoteRes.body.flashcard.answer_status).toBe('unverified');
+  });
+
+  it('denetim kayıtları (audit log) kişisel veri olmadan kaydedilir', async () => {
+    const modToken = await loginAs('demo_mod');
+    const auditRes = await request(app)
+      .get('/api/audit')
+      .set('Authorization', `Bearer ${modToken}`);
+    expect(auditRes.status).toBe(200);
+    expect(auditRes.body.logs.length).toBeGreaterThan(0);
+    const serialized = JSON.stringify(auditRes.body.logs);
+    expect(serialized).not.toContain('ip');
+    expect(serialized).not.toContain('email');
+  });
+
+  it('kayıt sırasında dönem/staj seçilir ve profil üzerinden değiştirilebilir', async () => {
+    const reg = await request(app).post('/api/auth/register').send({
+      username: 'stajyer_hekim',
+      password: 'guvenli-sifre-88',
+      selected_term_id: 4,
+    });
+    expect(reg.status).toBe(201);
+    expect(reg.body.user.selected_term_id).toBe(4);
+    expect(reg.body.user.selected_term.kind).toBe('staj');
+
+    const patch = await request(app)
+      .patch('/api/auth/profile')
+      .set('Authorization', `Bearer ${reg.body.token}`)
+      .send({ selected_term_id: 1 });
+    expect(patch.status).toBe(200);
+    expect(patch.body.user.selected_term_id).toBe(1);
+    expect(patch.body.user.selected_term.kind).toBe('donem');
+  });
+
+  it('sözlü simülatörü ve SM-2 aralıklı tekrarı yalnızca Dönem 4-5 stajları için aktiftir', async () => {
+    // term_id=1..3 (Dönem 1-2-3 komiteler) -> boş liste ve staj_only döner
+    for (const donemId of [1, 2, 3]) {
+      const donemOral = await request(app).get(`/api/oral/questions?term_id=${donemId}`);
+      expect(donemOral.status).toBe(200);
+      expect(donemOral.body.questions).toEqual([]);
+      expect(donemOral.body.staj_only).toBe(true);
+    }
+
+    // term_id=4 (Genel Cerrahi Stajı) -> sözlü soruları döner
+    const stajOral = await request(app).get('/api/oral/questions?term_id=4');
+    expect(stajOral.status).toBe(200);
+    expect(stajOral.body.questions.length).toBeGreaterThan(0);
+
+    // Sözlü SM-2 çalışma ve puanlama
+    const studentToken = await loginAs('demo_ogrenci');
+    const studyRes = await request(app)
+      .get('/api/oral/study?term_id=4')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(studyRes.status).toBe(200);
+    expect(studyRes.body.questions.length).toBeGreaterThan(0);
+
+    const qId = studyRes.body.questions[0].id;
+    const revRes = await request(app)
+      .post(`/api/oral/questions/${qId}/review`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ quality: 3 });
+    expect(revRes.status).toBe(200);
+    expect(revRes.body.review.repetitions).toBe(1);
+    expect(revRes.body.review.interval_days).toBe(1);
+
+    // dönem için sözlü önerisi 400 ile reddedilir
+    const badProposal = await request(app)
+      .post('/api/proposals')
+      .send({
+        target_type: 'oral_question_add',
+        term_id: 2,
+        payload: { prompt: 'Dönem sorusu denemesi', model_answer: 'Yanıt' },
+      });
+    expect(badProposal.status).toBe(400);
+  });
+
+  it('bütün stajı karışık çalışma ve notunu okudum işaretli dersleri karışık çözme çalışır', async () => {
+    const studentToken = await loginAs('demo_ogrenci');
+
+    // Tüm staj (term_id=4 -> Genel Cerrahi Stajı) karışık Anki modu
+    const allTermRes = await request(app)
+      .get('/api/flashcards/study?termId=4&shuffle=true&includeAll=true')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(allTermRes.status).toBe(200);
+    expect(allTermRes.body.cards.length).toBeGreaterThan(0);
+    expect(allTermRes.body.cards.every((c: { term_id: number }) => c.term_id === 4)).toBe(true);
+
+    // demo_ogrenci Akut Apandisit (topic_id=1) için 'completed' (Notunu Okudum) işaretli
+    const studiedRes = await request(app)
+      .get('/api/flashcards/study?termId=4&studiedOnly=true&shuffle=true&includeAll=true')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(studiedRes.status).toBe(200);
+    expect(studiedRes.body.cards.length).toBeGreaterThan(0);
+    expect(studiedRes.body.cards.every((c: { topic_id: number }) => c.topic_id === 1)).toBe(true);
+  });
+
+  it('admin paneli uçları yalnız admin yetkisine açıktır ve dönem/kullanıcı yönetir', async () => {
+    const studentToken = await loginAs('demo_ogrenci');
+    const denied = await request(app)
+      .get('/api/admin/overview')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(denied.status).toBe(403);
+
+    const adminToken = await loginAs('demo_admin');
+    const overview = await request(app)
+      .get('/api/admin/overview')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(overview.status).toBe(200);
+    expect(overview.body.counts.terms).toBeGreaterThanOrEqual(9);
+
+    const createdTerm = await request(app)
+      .post('/api/admin/terms')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ code: 'D5-ORT', name: 'Dönem 5 — Ortopedi Stajı', kind: 'staj', sort_order: 20 });
+    expect(createdTerm.status).toBe(201);
+    const newTermId = createdTerm.body.term.id;
+
+    const usersRes = await request(app)
+      .get('/api/admin/users')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(usersRes.status).toBe(200);
+    const target = usersRes.body.users.find((u: { username: string }) => u.username === 'yeni_hekim');
+    expect(target).toBeTruthy();
+
+    const grant = await request(app)
+      .patch(`/api/admin/users/${target.id}/admin`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ is_admin: true });
+    expect(grant.status).toBe(200);
+
+    const delTerm = await request(app)
+      .delete(`/api/admin/terms/${newTermId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(delTerm.status).toBe(200);
+  });
+
+  it('CSV şablonu döner ve yetkili moderatör/admin CSV ders programı içe aktarabilir', async () => {
+    const tpl = await request(app).get('/api/curriculum/csv-template');
+    expect(tpl.status).toBe(200);
+    expect(tpl.text).toContain('week_number,day_of_week,lesson_date,start_time');
+
+    const studentToken = await loginAs('demo_ogrenci');
+    const csvPayload = [
+      'week_number,day_of_week,lesson_date,start_time,end_time,course_name,title,lecture_hours,requires_qr,is_high_yield',
+      '2,Pazartesi,2026-03-09,09:00,10:50,Genel Cerrahi,"Üst GİS Kanama, Varis Yönetimi",2,1,1',
+      '2,Salı,2026-03-10,11:00,11:50,Genel Cerrahi,Meme Hastalıkları,1,0,1',
+    ].join('\n');
+
+    const forbidden = await request(app)
+      .post('/api/curriculum/terms/4/import-csv')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ csv: csvPayload });
+    expect(forbidden.status).toBe(403);
+
+    const modToken = await loginAs('demo_mod');
+    const imported = await request(app)
+      .post('/api/curriculum/terms/4/import-csv')
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({ csv: csvPayload });
+    expect(imported.status).toBe(201);
+    expect(imported.body.imported_topics).toBe(2);
+
+    // Noktalı virgül (;) ayırıcılı CSV de desteklenir
+    const semiCsv = [
+      'week_number;day_of_week;lesson_date;start_time;end_time;course_name;title;lecture_hours;requires_qr;is_high_yield',
+      '3;Çarşamba;2026-03-18;13:30;14:20;Çocuk Cerrahisi;Piloroplasti;1;1;1',
+    ].join('\n');
+    const semiImported = await request(app)
+      .post('/api/curriculum/terms/4/import-csv')
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({ csv: semiCsv });
+    expect(semiImported.status).toBe(201);
+    expect(semiImported.body.imported_topics).toBe(1);
+
+    const syllabus = await request(app).get('/api/curriculum/terms/4/syllabus');
+    expect(syllabus.status).toBe(200);
+    const gisTopic = syllabus.body.topics.find((t: { title: string }) => t.title.includes('Varis'));
+    expect(gisTopic).toBeTruthy();
+    expect(gisTopic.start_time).toBe('09:00');
+    expect(gisTopic.end_time).toBe('10:50');
+    expect(gisTopic.requires_qr).toBe(1);
+    expect(gisTopic.lesson_date).toBe('2026-03-09');
+  });
+
+  it('deste adından 25-26A / 25-26Aai yıl ve benzerlik bilgisini ayırır ve .apkg içe aktarır', async () => {
+    expect(parseExamPeriod('25-26A')).toEqual({ exam_period: '25-26A', similar_to_period: '' });
+    expect(parseExamPeriod('25-26Aai')).toEqual({ exam_period: '', similar_to_period: '25-26A' });
+    expect(parseExamPeriod('Donem4::GenelCerrahi::25-26Dai')).toEqual({
+      exam_period: '',
+      similar_to_period: '25-26D',
+    });
+    expect(parseExamPeriod('23-24Ai')).toEqual({ exam_period: '', similar_to_period: '23-24' });
+    expect(parseExamPeriod('2024-2025 Benzeri')).toEqual({ exam_period: '', similar_to_period: '24-25' });
+
+    // Seçili destede (deckId=1 -> Genel Cerrahi Yazılı Çıkmışları) yalnız okunmuş konular
+    const studentToken = await loginAs('demo_ogrenci');
+    const deckStudied = await request(app)
+      .get('/api/flashcards/study?deckId=1&studiedOnly=true&shuffle=true&includeAll=true')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(deckStudied.status).toBe(200);
+    expect(deckStudied.body.cards.length).toBeGreaterThan(0);
+    expect(deckStudied.body.cards.every((c: { deck_id: number; topic_id: number }) => c.deck_id === 1 && c.topic_id === 1)).toBe(true);
+
+    // Filtered Deck (odid + did) içeren sentetik .apkg oluştur ve /api/flashcards/import-apkg ile aktar
+    const apkgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelengi-apkg-src-'));
+    const ankiDbPath = path.join(apkgDir, 'collection.anki2');
+    const ankiDb = new Database(ankiDbPath);
+    ankiDb.exec(`
+      CREATE TABLE col (decks TEXT NOT NULL);
+      CREATE TABLE notes (id INTEGER PRIMARY KEY, flds TEXT NOT NULL, tags TEXT NOT NULL);
+      CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL, odid INTEGER NOT NULL DEFAULT 0);
+    `);
+    const decksJson = JSON.stringify({
+      10: { name: 'Donem4::GenelCerrahi::25-26A' },
+      20: { name: 'Donem4::GenelCerrahi::25-26Aai' },
+      30: { name: 'Donem4::GenelCerrahi::Genel_Cerrahi::Akut_Apandisit Filtered Deck' },
+    });
+    ankiDb.prepare('INSERT INTO col (decks) VALUES (?)').run(decksJson);
+    ankiDb
+      .prepare('INSERT INTO notes (id, flds, tags) VALUES (?, ?, ?)')
+      .run(101, 'Soru 25-26A ön yüz\x1fCevap 25-26A arka yüz', 'Akut_Apandisit');
+    ankiDb
+      .prepare('INSERT INTO notes (id, flds, tags) VALUES (?, ?, ?)')
+      .run(102, 'Soru 25-26Aai ön yüz<br>detay\x1fCevap 25-26Aai', '');
+    // Filtered deck did=30, original deck odid=10 / 20
+    ankiDb.prepare('INSERT INTO cards (id, nid, did, odid) VALUES (?, ?, ?, ?)').run(1001, 101, 30, 10);
+    ankiDb.prepare('INSERT INTO cards (id, nid, did, odid) VALUES (?, ?, ?, ?)').run(1002, 102, 30, 20);
+    ankiDb.close();
+
+    const apkgZip = path.join(apkgDir, 'gc.apkg');
+    execFileSync('python3', ['-m', 'zipfile', '-c', apkgZip, ankiDbPath]);
+
+    const modToken = await loginAs('demo_mod');
+    const upRes = await request(app)
+      .post('/api/flashcards/import-apkg')
+      .set('Authorization', `Bearer ${modToken}`)
+      .field('deck_id', '1')
+      .attach('file', apkgZip);
+    expect(upRes.status).toBe(201);
+    expect(upRes.body.imported_cards).toBe(2);
+    expect(upRes.body.detected_periods).toContain('25-26A Çıkmış');
+    expect(upRes.body.detected_periods).toContain('25-26A Benzeri');
+
+    const cardsRes = await request(app).get('/api/flashcards/decks/1/cards');
+    const c2526 = cardsRes.body.cards.find((c: { front: string }) => c.front.includes('25-26A ön yüz'));
+    const c2526Ai = cardsRes.body.cards.find((c: { front: string }) => c.front.includes('25-26Aai ön yüz'));
+    expect(c2526.exam_period).toBe('25-26A');
+    expect(c2526.similar_to_period).toBe('');
+    expect(c2526Ai.exam_period).toBe('');
+    expect(c2526Ai.similar_to_period).toBe('25-26A');
+
+    fs.rmSync(apkgDir, { recursive: true, force: true });
+  });
+
+  it('deste kart listesi sayfalama ve çalışma kuyruğu küçük paketlerle (limit + excludeIds) çalışır', async () => {
+    const page1 = await request(app).get('/api/flashcards/decks/1/cards?limit=1&offset=0');
+    expect(page1.status).toBe(200);
+    expect(page1.body.cards.length).toBe(1);
+    expect(page1.body.total).toBeGreaterThan(1);
+    expect(page1.body.has_more).toBe(true);
+
+    const study1 = await request(app).get('/api/flashcards/study?deckId=1&limit=1&includeAll=true');
+    expect(study1.status).toBe(200);
+    expect(study1.body.cards.length).toBe(1);
+    expect(study1.body.total_matching).toBeGreaterThan(1);
+    expect(study1.body.has_more).toBe(true);
+
+    const firstId = study1.body.cards[0].id;
+    const study2 = await request(app).get(
+      `/api/flashcards/study?deckId=1&limit=1&includeAll=true&excludeIds=${firstId}`
+    );
+    expect(study2.status).toBe(200);
+    expect(study2.body.cards.length).toBe(1);
+    expect(study2.body.cards[0].id).not.toBe(firstId);
+  });
+
+  it('kardeş konularda (-1/-2) okunan konu filtresi eşleşir ve kartta topic_title döner', async () => {
+    const t1 = db
+      .prepare("INSERT INTO topics (course_id, week_number, day_of_week, schedule_order, title) VALUES (1, 1, 1, 9, 'Meme Kardeş Testi-1')")
+      .run();
+    const t2 = db
+      .prepare("INSERT INTO topics (course_id, week_number, day_of_week, schedule_order, title) VALUES (1, 2, 1, 9, 'Meme Kardeş Testi-2')")
+      .run();
+    const tp1 = Number(t1.lastInsertRowid);
+    const tp2 = Number(t2.lastInsertRowid);
+
+    db.prepare(
+      "INSERT INTO flashcards (deck_id, topic_id, front, back, source_type) VALUES (1, ?, 'Kardeş test sorusu', 'Cevap', 'cikmis')"
+    ).run(tp1);
+
+    const res = await request(app).get(
+      `/api/flashcards/study?deckId=1&topicIds=${tp2}&includeAll=true`
+    );
+    expect(res.status).toBe(200);
+    const hit = res.body.cards.find((c: { front: string }) => c.front === 'Kardeş test sorusu');
+    expect(hit).toBeDefined();
+    expect(hit.topic_id).toBe(tp1);
+    expect(hit.topic_title).toBe('Meme Kardeş Testi-1');
+  });
+});

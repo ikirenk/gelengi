@@ -1,0 +1,31 @@
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3001}:3001"
+    env_file:
+      - ../.env
+    environment:
+      - NODE_ENV=production
+      - DATA_DIR=/app/data
+    volumes:
+      - ../data:/app/data
+
+  backup:
+    image: alpine:3.20
+    restart: unless-stopped
+    depends_on:
+      - app
+    volumes:
+      - ../data:/app/data:ro
+      - ../backups:/app/backups
+      - ../scripts:/app/scripts:ro
+    environment:
+      - DATA_DIR=/app/data
+      - BACKUP_DIR=/app/backups
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "apk add --no-cache bash sqlite gzip tar >/dev/null && while true; do /app/scripts/backup.sh; sleep 86400; done"
