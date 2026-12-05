@@ -276,6 +276,39 @@ CREATE TABLE IF NOT EXISTS study_activity_daily (
   PRIMARY KEY (user_id, activity_date)
 );
 
+CREATE TABLE IF NOT EXISTS user_mistakes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL CHECK (item_type IN ('flashcard', 'oral')),
+  item_id INTEGER NOT NULL,
+  wrong_count INTEGER NOT NULL DEFAULT 1,
+  reason_note TEXT NOT NULL DEFAULT '',
+  resolved INTEGER NOT NULL DEFAULT 0,
+  last_wrong_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(user_id, item_type, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS study_playlists (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  is_shared INTEGER NOT NULL DEFAULT 0,
+  share_code TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS study_playlist_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  playlist_id INTEGER NOT NULL REFERENCES study_playlists(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL CHECK (item_type IN ('topic', 'flashcard', 'oral')),
+  item_id INTEGER NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  added_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(playlist_id, item_type, item_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp);
 CREATE INDEX IF NOT EXISTS idx_flashcards_deck ON flashcards(deck_id);
 CREATE INDEX IF NOT EXISTS idx_topics_course ON topics(course_id);

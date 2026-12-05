@@ -1,17 +1,21 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpRight,
   BookOpen,
   Download,
   Eraser,
   Hand,
   Highlighter,
+  ImagePlus,
+  Move,
   PenTool,
   Plus,
   RotateCcw,
   Save,
   Share2,
   Trash2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -20,7 +24,7 @@ import { ContentDisclaimerBox } from './LegalNoticeModal';
 import type { SharedTopicNote, User } from '../types';
 
 export type ScratchpadTabKey = 'ozet' | 'super' | 'sozlu';
-type ToolMode = 'scroll' | 'pen' | 'highlighter' | 'eraser';
+type ToolMode = 'scroll' | 'pen' | 'highlighter' | 'arrow' | 'eraser';
 
 interface Props {
   topicId: number;
@@ -29,19 +33,31 @@ interface Props {
   topicTitle?: string;
   onSharedChanged?: () => void;
   sharedNote?: SharedTopicNote | null;
+  clozeActive?: boolean;
   children?: React.ReactNode;
 }
 
 interface Stroke {
-  tool?: 'pen' | 'highlighter' | 'eraser';
+  tool?: 'pen' | 'highlighter' | 'arrow' | 'eraser';
   color: string;
   width: number;
   eraser?: boolean;
+  shape?: 'arrow' | 'line' | 'rect' | 'ellipse';
   points: Array<{ x: number; y: number }>;
+}
+
+interface PinnedImage {
+  id: string;
+  dataUrl: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 interface TabBoardState {
   strokes: Stroke[];
+  images?: PinnedImage[];
   extraHeight: number;
 }
 
@@ -70,6 +86,18 @@ const HIGHLIGHTER_COLORS = [
   { label: 'Mavi', value: '#93c5fd' },
   { label: 'Turuncu', value: '#fdba74' },
 ];
+
+function isStylusEraserEvent(e: {
+  pointerType: string;
+  button: number;
+  buttons: number;
+}): boolean {
+  if (e.pointerType !== 'pen') return false;
+  // W3C Pointer Events:
+  // button === 5 or (buttons & 32): Pen Eraser (inverted tip / Android TOOL_TYPE_ERASER / Surface eraser)
+  // button === 2 or (buttons & 2): Stylus barrel/side button (Samsung S-Pen, Wacom, Surface side button)
+  return e.button === 5 || e.button === 2 || (e.buttons & 32) !== 0 || (e.buttons & 2) !== 0;
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -110,65 +138,192 @@ function hitTestStroke(s: Stroke, x: number, y: number): boolean {
   return false;
 }
 
-function drawStrokesToContext(
-  ctx: CanvasRenderingContext2D,
-  list: Stroke[],
-  isDark: boolean
-): void {
-  for (const s of list) {
-    const pts = s.points;
-    if (!pts || pts.length === 0) continue;
-    ctx.save();
-    if (s.tool === 'eraser' || s.eraser) {
-      ctx.globalCompositeOperation = 'destination-out';
-      ctx.globalAlpha = 1;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.lineWidth = Math.max(16, s.width * 5);
-      ctx.strokeStyle = 'rgba(0,0,0,1)';
-      ctx.fillStyle = 'rgba(0,0,0,1)';
-    } else if (s.tool === 'highlighter') {
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.globalAlpha = 0.34;
-      ctx.lineCap = 'butt';
-      ctx.lineJoin = 'round';
-      ctx.lineWidth = s.width;
-      ctx.strokeStyle = s.color;
-      ctx.fillStyle = s.color;
-    } else {
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.globalAlpha = 1;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.lineWidth = s.width;
-      const color = isDark && s.color === '#1c1917' ? '#e7e5e4' : s.color;
-      ctx.strokeStyle = color;
-      ctx.fillStyle = color;
-    }
-
-    if (pts.length === 1) {
-      ctx.beginPath();
-      ctx.arc(pts[0].x, pts[0].y, Math.max(0.8, ctx.lineWidth / 2), 0, Math.PI * 2);
-      ctx.fill();
-    } else if (pts.length === 2) {
-      ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      ctx.lineTo(pts[1].x, pts[1].y);
-      ctx.stroke();
-    } else {
-      ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < pts.length - 1; i++) {
-        const midX = (pts[i].x + pts[i + 1].x) / 2;
-        const midY = (pts[i].y + pts[i + 1].y) / 2;
-        ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
-      }
-      const last = pts[pts.length - 1];
-      ctx.lineTo(last.x, last.y);
-      ctx.stroke();
-    }
-    ctx.restore();
+function buildStrokePathD(pts: Array<{ x: number; y: number }>): string {
+  if (!pts || pts.length === 0) return '';
+  if (pts.length === 1) {
+    const p = pts[0];
+    return `M ${p.x - 0.05} ${p.y} L ${p.x + 0.05} ${p.y}`;
   }
+  if (pts.length === 2) {
+    return `M ${pts[0].x} ${pts[0].y} L ${pts[1].x} ${pts[1].y}`;
+  }
+  let d = `M ${pts[0].x} ${pts[0].y}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const midX = Math.round(((pts[i].x + pts[i + 1].x) / 2) * 100) / 100;
+    const midY = Math.round(((pts[i].y + pts[i + 1].y) / 2) * 100) / 100;
+    d += ` Q ${pts[i].x} ${pts[i].y} ${midX} ${midY}`;
+  }
+  const last = pts[pts.length - 1];
+  d += ` L ${last.x} ${last.y}`;
+  return d;
+}
+
+function buildArrowHeadPathD(
+  p1: { x: number; y: number },
+  p2: { x: number; y: number },
+  strokeWidth: number
+): string {
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 4) return '';
+  const angle = Math.atan2(dy, dx);
+  const headLen = Math.min(len * 0.45, Math.max(10, strokeWidth * 3.8));
+  const spread = 0.45;
+  const x1 = Math.round((p2.x - headLen * Math.cos(angle - spread)) * 10) / 10;
+  const y1 = Math.round((p2.y - headLen * Math.sin(angle - spread)) * 10) / 10;
+  const x2 = Math.round((p2.x - headLen * Math.cos(angle + spread)) * 10) / 10;
+  const y2 = Math.round((p2.y - headLen * Math.sin(angle + spread)) * 10) / 10;
+  return `M ${x1} ${y1} L ${p2.x} ${p2.y} L ${x2} ${y2}`;
+}
+
+function buildCombinedStrokeD(s: {
+  tool?: string;
+  shape?: string;
+  width: number;
+  points: Array<{ x: number; y: number }>;
+}): string {
+  const pts = s.points;
+  if (s.tool === 'arrow' || s.shape === 'arrow') {
+    const p1 = pts[0];
+    const p2 = pts[pts.length - 1];
+    if (!p1 || !p2) return '';
+    return `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y} ${buildArrowHeadPathD(p1, p2, s.width)}`;
+  }
+  if (s.shape === 'rect' || s.shape === 'line') {
+    return pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ');
+  }
+  return buildStrokePathD(pts);
+}
+
+function trySnapStroke(
+  pts: Array<{ x: number; y: number }>
+): { shape: 'line' | 'rect' | 'ellipse'; points: Array<{ x: number; y: number }> } | null {
+  if (pts.length < 6) return null;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const w = maxX - minX;
+  const h = maxY - minY;
+  const diag = Math.hypot(w, h);
+  if (diag < 26) return null;
+
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  const endDist = Math.hypot(last.x - first.x, last.y - first.y);
+
+  // Kapalı şekil (Kutu veya Elips)
+  if (endDist <= Math.max(28, diag * 0.24) && w >= 18 && h >= 18) {
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    const rx = w / 2;
+    const ry = h / 2;
+    let rectErr = 0;
+    let ellErr = 0;
+    for (const p of pts) {
+      const dxEdge = Math.min(Math.abs(p.x - minX), Math.abs(maxX - p.x)) / Math.max(1, rx);
+      const dyEdge = Math.min(Math.abs(p.y - minY), Math.abs(maxY - p.y)) / Math.max(1, ry);
+      rectErr += Math.min(dxEdge, dyEdge);
+      const normR = Math.hypot((p.x - cx) / Math.max(1, rx), (p.y - cy) / Math.max(1, ry));
+      ellErr += Math.abs(normR - 1);
+    }
+    const r1 = (n: number) => Math.round(n * 10) / 10;
+    if (rectErr < ellErr * 0.9) {
+      return {
+        shape: 'rect',
+        points: [
+          { x: r1(minX), y: r1(minY) },
+          { x: r1(maxX), y: r1(minY) },
+          { x: r1(maxX), y: r1(maxY) },
+          { x: r1(minX), y: r1(maxY) },
+          { x: r1(minX), y: r1(minY) },
+        ],
+      };
+    }
+    const circlePts: Array<{ x: number; y: number }> = [];
+    const steps = 36;
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      circlePts.push({ x: r1(cx + rx * Math.cos(a)), y: r1(cy + ry * Math.sin(a)) });
+    }
+    return { shape: 'ellipse', points: circlePts };
+  }
+
+  // Açık düz çizgi
+  if (endDist >= 26) {
+    let maxDev = 0;
+    for (const p of pts) {
+      const d = pointToSegmentDist(p.x, p.y, first.x, first.y, last.x, last.y);
+      if (d > maxDev) maxDev = d;
+    }
+    if (maxDev <= Math.max(14, endDist * 0.14)) {
+      return { shape: 'line', points: [first, last] };
+    }
+  }
+  return null;
+}
+
+async function compressImageFileToDataUrl(
+  file: Blob
+): Promise<{ dataUrl: string; w: number; h: number }> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = reject;
+      el.src = url;
+    });
+    const maxDim = 960;
+    const scale = Math.min(1, maxDim / Math.max(1, img.naturalWidth, img.naturalHeight));
+    const cw = Math.max(1, Math.round(img.naturalWidth * scale));
+    const ch = Math.max(1, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.drawImage(img, 0, 0, cw, ch);
+    }
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+    const logicalW = Math.min(380, Math.max(140, cw));
+    const logicalH = Math.max(60, Math.round((logicalW * ch) / Math.max(1, cw)));
+    return { dataUrl, w: logicalW, h: logicalH };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function buildSvgMarkupForPdf(list: Stroke[], exportHeight: number): string {
+  const shapes: string[] = [];
+  for (const s of list) {
+    if (s.tool === 'eraser' || s.eraser || !s.points || s.points.length === 0) continue;
+    const isHl = s.tool === 'highlighter';
+    const opacityAttr = isHl ? ' fill-opacity="0.34" stroke-opacity="0.34"' : '';
+    if (s.points.length === 1) {
+      const p = s.points[0];
+      const r = Math.max(0.8, s.width / 2);
+      shapes.push(
+        `<circle cx="${p.x}" cy="${p.y}" r="${r}" fill="${escapeHtml(s.color)}"${opacityAttr} />`
+      );
+    } else {
+      const d = buildCombinedStrokeD(s);
+      const linecap = isHl ? 'butt' : 'round';
+      shapes.push(
+        `<path d="${d}" fill="none" stroke="${escapeHtml(s.color)}" stroke-width="${s.width}" stroke-linecap="${linecap}" stroke-linejoin="round"${opacityAttr} />`
+      );
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${LOGICAL_WIDTH} ${exportHeight}" width="${LOGICAL_WIDTH}" height="${exportHeight}" class="stroke-layer" shape-rendering="geometricPrecision">${shapes.join('')}</svg>`;
 }
 
 function parseStoredBoard(
@@ -192,6 +347,7 @@ function parseStoredBoard(
       for (const [k, v] of Object.entries(v2.tabs)) {
         out[k] = {
           strokes: Array.isArray(v?.strokes) ? v.strokes : [],
+          images: Array.isArray(v?.images) ? v.images : [],
           extraHeight: Math.max(160, Number(v?.extraHeight) || DEFAULT_EXTRA_HEIGHT),
         };
       }
@@ -228,6 +384,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
   topicTitle = '',
   onSharedChanged,
   sharedNote = null,
+  clozeActive = false,
   children,
 }) => {
   const isViewer = Boolean(sharedNote);
@@ -247,6 +404,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
 
   const [textNote, setTextNote] = useState('');
   const [strokes, setStrokes] = useState<Stroke[]>([]);
+  const [images, setImages] = useState<PinnedImage[]>([]);
   const [extraHeight, setExtraHeight] = useState(DEFAULT_EXTRA_HEIGHT);
 
   const [tool, setTool] = useState<ToolMode>('pen');
@@ -254,9 +412,11 @@ export const PersonalScratchpad: React.FC<Props> = ({
   const [penWidth, setPenWidth] = useState(2.5);
   const [highlightColor, setHighlightColor] = useState('#fde047');
   const [highlightWidth, setHighlightWidth] = useState(20);
-  const [penOnly, setPenOnly] = useState(false);
+  const [penOnly, setPenOnly] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [canUndo, setCanUndo] = useState(false);
+  const [stylusButtonErasing, setStylusButtonErasing] = useState(false);
+  const [snapToast, setSnapToast] = useState(false);
 
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [loaded, setLoaded] = useState(false);
@@ -276,14 +436,28 @@ export const PersonalScratchpad: React.FC<Props> = ({
   const outerRef = useRef<HTMLDivElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const contentWrapRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const activePathRef = useRef<SVGPathElement | null>(null);
 
   const strokesRef = useRef<Stroke[]>([]);
+  const imagesRef = useRef<PinnedImage[]>([]);
   const undoStackRef = useRef<Stroke[][]>([]);
   const drawingStrokeRef = useRef<Stroke | null>(null);
   const isErasingRef = useRef(false);
   const erasedInGestureRef = useRef(false);
   const activePenRef = useRef(false);
+  const stylusButtonErasingRef = useRef(false);
+  const holdTimerRef = useRef<number | null>(null);
+  const holdAnchorRef = useRef<{ x: number; y: number } | null>(null);
+  const strokeSnappedRef = useRef(false);
+  const imgInputRef = useRef<HTMLInputElement | null>(null);
+  const draggingImgRef = useRef<{
+    id: string;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
   const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
 
@@ -355,9 +529,11 @@ export const PersonalScratchpad: React.FC<Props> = ({
       setTextNote(sharedNote.text_note || '');
       const map = parseStoredBoard(sharedNote.strokes_json, sharedNote.canvas_height);
       tabsMapRef.current = map;
-      const cur = map[tabKey] || { strokes: [], extraHeight: DEFAULT_EXTRA_HEIGHT };
+      const cur = map[tabKey] || { strokes: [], images: [], extraHeight: DEFAULT_EXTRA_HEIGHT };
       strokesRef.current = cur.strokes;
       setStrokes(cur.strokes);
+      imagesRef.current = cur.images || [];
+      setImages(cur.images || []);
       setExtraHeight(cur.extraHeight);
       setIsShared(true);
       setShareTitle(sharedNote.share_title || '');
@@ -381,9 +557,11 @@ export const PersonalScratchpad: React.FC<Props> = ({
           setShareTitle(d.note.share_title || '');
           const map = parseStoredBoard(d.note.strokes_json, d.note.canvas_height);
           tabsMapRef.current = map;
-          const cur = map[tabKey] || { strokes: [], extraHeight: DEFAULT_EXTRA_HEIGHT };
+          const cur = map[tabKey] || { strokes: [], images: [], extraHeight: DEFAULT_EXTRA_HEIGHT };
           strokesRef.current = cur.strokes;
           setStrokes(cur.strokes);
+          imagesRef.current = cur.images || [];
+          setImages(cur.images || []);
           setExtraHeight(cur.extraHeight);
           setLoaded(true);
         })
@@ -411,65 +589,86 @@ export const PersonalScratchpad: React.FC<Props> = ({
                 parsed.canvas_height || DEFAULT_EXTRA_HEIGHT
               );
           tabsMapRef.current = map;
-          const cur = map[tabKey] || { strokes: [], extraHeight: DEFAULT_EXTRA_HEIGHT };
+          const cur = map[tabKey] || { strokes: [], images: [], extraHeight: DEFAULT_EXTRA_HEIGHT };
           strokesRef.current = cur.strokes;
           setStrokes(cur.strokes);
+          imagesRef.current = cur.images || [];
+          setImages(cur.images || []);
           setExtraHeight(cur.extraHeight);
         } else {
           tabsMapRef.current = {};
           strokesRef.current = [];
+          imagesRef.current = [];
           setTextNote('');
           setStrokes([]);
+          setImages([]);
           setExtraHeight(DEFAULT_EXTRA_HEIGHT);
         }
       } catch {
         tabsMapRef.current = {};
         strokesRef.current = [];
+        imagesRef.current = [];
         setTextNote('');
         setStrokes([]);
+        setImages([]);
         setExtraHeight(DEFAULT_EXTRA_HEIGHT);
       }
       setLoaded(true);
     }
   }, [topicId, user?.id, tabKey, sharedNote?.user_id, sharedNote?.strokes_json]);
 
-  const redrawCanvas = useCallback(
-    (list: Stroke[], activeStroke?: Stroke | null) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const rawDpr = window.devicePixelRatio || 1;
-      const effDpr = Math.min(rawDpr, 14000 / Math.max(1, logicalHeight));
-      const targetW = Math.max(1, Math.round(LOGICAL_WIDTH * effDpr));
-      const targetH = Math.max(1, Math.round(logicalHeight * effDpr));
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
+  useEffect(() => {
+    if (clozeActive && !isViewer) {
+      setTool('scroll');
+    }
+  }, [clozeActive, isViewer]);
 
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+  const clearHoldTimer = () => {
+    if (holdTimerRef.current) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+  };
 
-      ctx.setTransform(effDpr, 0, 0, effDpr, 0, 0);
-      ctx.clearRect(0, 0, LOGICAL_WIDTH, logicalHeight);
-
-      const isDark = document.documentElement.classList.contains('dark');
-      const all = activeStroke ? [...list, activeStroke] : list;
-      drawStrokesToContext(ctx, all, isDark);
-    },
-    [logicalHeight]
-  );
+  const updateActiveStrokeDom = (activeStroke: Stroke | null) => {
+    const pathEl = activePathRef.current;
+    if (!pathEl) return;
+    if (!activeStroke || activeStroke.points.length === 0) {
+      pathEl.setAttribute('d', '');
+      pathEl.setAttribute('visibility', 'hidden');
+      return;
+    }
+    const isHl = activeStroke.tool === 'highlighter';
+    const isDark = document.documentElement.classList.contains('dark');
+    const color =
+      !isHl && isDark && activeStroke.color === '#1c1917' ? '#e7e5e4' : activeStroke.color;
+    let d: string;
+    if (activeStroke.points.length === 1 && isHl) {
+      const p = activeStroke.points[0];
+      const half = Math.max(1, activeStroke.width / 2);
+      d = `M ${p.x - half} ${p.y} L ${p.x + half} ${p.y}`;
+    } else {
+      d = buildCombinedStrokeD(activeStroke);
+    }
+    pathEl.setAttribute('d', d);
+    pathEl.setAttribute('stroke', color);
+    pathEl.setAttribute('stroke-width', String(activeStroke.width));
+    pathEl.setAttribute('stroke-opacity', isHl ? '0.34' : '1');
+    pathEl.setAttribute('stroke-linecap', isHl ? 'butt' : 'round');
+    pathEl.setAttribute('visibility', 'visible');
+  };
 
   useEffect(() => {
-    if (!effectiveReadMode) {
-      redrawCanvas(strokes);
-    }
-  }, [strokes, logicalHeight, loaded, effectiveReadMode, redrawCanvas]);
+    drawingStrokeRef.current = null;
+    isErasingRef.current = false;
+    updateActiveStrokeDom(null);
+  }, [topicId, tabKey, sharedNote?.user_id]);
 
   // Tabletlerde kalem/parmak çizerken veya 2 parmakla yakınlaştırırken sayfanın zıplamasını engelle
   useEffect(() => {
     if (effectiveReadMode || isViewer) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    const svg = svgRef.current;
+    if (!svg) return;
     const onTouchPrevent = (e: TouchEvent) => {
       if (tool === 'scroll') return;
       if (!penOnly || e.touches.length >= 2) {
@@ -484,18 +683,22 @@ export const PersonalScratchpad: React.FC<Props> = ({
         e.preventDefault();
       }
     };
-    canvas.addEventListener('touchstart', onTouchPrevent, { passive: false });
-    canvas.addEventListener('touchmove', onTouchPrevent, { passive: false });
+    svg.addEventListener('touchstart', onTouchPrevent, { passive: false });
+    svg.addEventListener('touchmove', onTouchPrevent, { passive: false });
     return () => {
-      canvas.removeEventListener('touchstart', onTouchPrevent);
-      canvas.removeEventListener('touchmove', onTouchPrevent);
+      svg.removeEventListener('touchstart', onTouchPrevent);
+      svg.removeEventListener('touchmove', onTouchPrevent);
     };
   }, [tool, penOnly, effectiveReadMode, isViewer]);
 
-  const buildBoardPayload = (nextStrokes: Stroke[], nextExtraH: number): StoredBoardV2 => {
+  const buildBoardPayload = (
+    nextStrokes: Stroke[],
+    nextExtraH: number,
+    nextImages: PinnedImage[] = imagesRef.current
+  ): StoredBoardV2 => {
     const nextTabs = {
       ...tabsMapRef.current,
-      [tabKey]: { strokes: nextStrokes, extraHeight: nextExtraH },
+      [tabKey]: { strokes: nextStrokes, images: nextImages, extraHeight: nextExtraH },
     };
     tabsMapRef.current = nextTabs;
     return {
@@ -505,10 +708,15 @@ export const PersonalScratchpad: React.FC<Props> = ({
     };
   };
 
-  const persistNow = async (nextText: string, nextStrokes: Stroke[], nextExtraH: number) => {
+  const persistNow = async (
+    nextText: string,
+    nextStrokes: Stroke[],
+    nextExtraH: number,
+    nextImages: PinnedImage[] = imagesRef.current
+  ) => {
     if (isViewer) return;
     setSaveStatus('saving');
-    const board = buildBoardPayload(nextStrokes, nextExtraH);
+    const board = buildBoardPayload(nextStrokes, nextExtraH, nextImages);
     const boundedHeight = Math.min(12000, Math.max(320, Math.round(nextExtraH)));
     try {
       if (user) {
@@ -536,14 +744,60 @@ export const PersonalScratchpad: React.FC<Props> = ({
     }
   };
 
-  const schedulePersist = (nextText: string, nextStrokes: Stroke[], nextExtraH: number) => {
+  const schedulePersist = (
+    nextText: string,
+    nextStrokes: Stroke[],
+    nextExtraH: number,
+    nextImages: PinnedImage[] = imagesRef.current
+  ) => {
     if (!loaded || isViewer) return;
     setSaveStatus('saving');
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
-      persistNow(nextText, nextStrokes, nextExtraH).catch(() => undefined);
+      persistNow(nextText, nextStrokes, nextExtraH, nextImages).catch(() => undefined);
     }, 700);
   };
+
+  const pinImageBlob = async (blob: Blob) => {
+    if (isViewer) return;
+    try {
+      const { dataUrl, w, h } = await compressImageFileToDataUrl(blob);
+      const sheetTop = sheetRef.current?.getBoundingClientRect().top ?? 0;
+      const offsetY = Math.max(24, Math.round((-sheetTop + 80) / Math.max(0.4, effectiveScale)));
+      const y = Math.min(Math.max(24, logicalHeight - h - 16), offsetY);
+      const nextImg: PinnedImage = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        dataUrl,
+        x: Math.round((LOGICAL_WIDTH - w) / 2),
+        y: Math.max(24, y),
+        w,
+        h,
+      };
+      const nextImages = [...imagesRef.current, nextImg];
+      imagesRef.current = nextImages;
+      setImages(nextImages);
+      schedulePersist(textNote, strokesRef.current, extraHeight, nextImages);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (isViewer || effectiveReadMode) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const tag = (document.activeElement?.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const items = Array.from(e.clipboardData?.items || []);
+      const imgItem = items.find((it) => it.type.startsWith('image/'));
+      if (!imgItem) return;
+      const file = imgItem.getAsFile();
+      if (!file) return;
+      e.preventDefault();
+      pinImageBlob(file).catch(() => undefined);
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  });
 
   const getPointFromClient = (clientX: number, clientY: number, rect: DOMRect) => {
     const x = ((clientX - rect.left) / Math.max(1, rect.width)) * LOGICAL_WIDTH;
@@ -564,19 +818,26 @@ export const PersonalScratchpad: React.FC<Props> = ({
       }
       strokesRef.current = remaining;
       setStrokes(remaining);
-      redrawCanvas(remaining);
     }
   };
 
-  const handlePointerEnter = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const setStylusEraserVisual = (active: boolean) => {
+    if (stylusButtonErasingRef.current !== active) {
+      stylusButtonErasingRef.current = active;
+      setStylusButtonErasing(active);
+    }
+  };
+
+  const handlePointerEnter = (e: React.PointerEvent<SVGSVGElement>) => {
     if (isViewer) return;
     if (e.pointerType === 'pen') {
       activePenRef.current = true;
       e.currentTarget.style.touchAction = 'none';
+      setStylusEraserVisual(isStylusEraserEvent(e));
     }
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (isViewer || tool === 'scroll') return;
 
     if (e.pointerType === 'touch') {
@@ -584,7 +845,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
       if (activeTouchesRef.current.size >= 2) {
         if (drawingStrokeRef.current) {
           drawingStrokeRef.current = null;
-          redrawCanvas(strokesRef.current);
+          updateActiveStrokeDom(null);
         }
         isErasingRef.current = false;
         const pts = Array.from(activeTouchesRef.current.values());
@@ -622,34 +883,44 @@ export const PersonalScratchpad: React.FC<Props> = ({
 
     const rect = e.currentTarget.getBoundingClientRect();
     const pt = getPointFromClient(e.clientX, e.clientY, rect);
+    const stylusEraser = isStylusEraserEvent(e);
 
-    if (tool === 'eraser') {
+    if (tool === 'eraser' || stylusEraser) {
       isErasingRef.current = true;
       erasedInGestureRef.current = false;
+      setStylusEraserVisual(stylusEraser);
       eraseAtPoint(pt);
       return;
     }
+    setStylusEraserVisual(false);
 
-    const activeTool: 'pen' | 'highlighter' = tool === 'highlighter' ? 'highlighter' : 'pen';
+    const activeTool: 'pen' | 'highlighter' | 'arrow' =
+      tool === 'highlighter' ? 'highlighter' : tool === 'arrow' ? 'arrow' : 'pen';
     const baseWidth =
       activeTool === 'highlighter'
         ? highlightWidth
         : penWidth * (e.pointerType === 'pen' && e.pressure > 0 ? 0.75 + e.pressure * 0.5 : 1);
 
+    strokeSnappedRef.current = false;
+    clearHoldTimer();
+    holdAnchorRef.current = pt;
+
     drawingStrokeRef.current = {
       tool: activeTool,
+      shape: activeTool === 'arrow' ? 'arrow' : undefined,
       color: activeTool === 'highlighter' ? highlightColor : penColor,
       width: Number(baseWidth.toFixed(2)),
-      points: [pt],
+      points: activeTool === 'arrow' ? [pt, pt] : [pt],
     };
-    redrawCanvas(strokesRef.current, drawingStrokeRef.current);
+    updateActiveStrokeDom(drawingStrokeRef.current);
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     if (isViewer) return;
     if (e.pointerType === 'touch' && activeTouchesRef.current.has(e.pointerId)) {
       activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (activeTouchesRef.current.size === 2) {
+        clearHoldTimer();
         const pts = Array.from(activeTouchesRef.current.values());
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         const midX = (pts[0].x + pts[1].x) / 2;
@@ -671,6 +942,32 @@ export const PersonalScratchpad: React.FC<Props> = ({
     if (e.pointerType === 'pen') {
       activePenRef.current = true;
       e.preventDefault();
+      const stylusEraser = isStylusEraserEvent(e);
+      if (stylusEraser && drawingStrokeRef.current) {
+        clearHoldTimer();
+        const pendingStroke = drawingStrokeRef.current;
+        drawingStrokeRef.current = null;
+        updateActiveStrokeDom(null);
+        if (pendingStroke.points.length > 2) {
+          pushUndoSnapshot(strokesRef.current);
+          const committed = [...strokesRef.current, pendingStroke];
+          strokesRef.current = committed;
+          setStrokes(committed);
+          schedulePersist(textNote, committed, extraHeight);
+        }
+        isErasingRef.current = true;
+        erasedInGestureRef.current = false;
+        setStylusEraserVisual(true);
+      } else if (!stylusEraser && isErasingRef.current && tool !== 'eraser') {
+        isErasingRef.current = false;
+        setStylusEraserVisual(false);
+        if (erasedInGestureRef.current) {
+          erasedInGestureRef.current = false;
+          schedulePersist(textNote, strokesRef.current, extraHeight);
+        }
+      } else if (!drawingStrokeRef.current && !isErasingRef.current) {
+        setStylusEraserVisual(stylusEraser);
+      }
     }
 
     const rect = e.currentTarget.getBoundingClientRect();
@@ -690,21 +987,61 @@ export const PersonalScratchpad: React.FC<Props> = ({
     if (penOnly && e.pointerType !== 'pen') return;
 
     const stroke = drawingStrokeRef.current;
+    if (stroke.tool === 'arrow') {
+      const lastEv = eventsToProcess[eventsToProcess.length - 1];
+      const endPt = getPointFromClient(lastEv.clientX, lastEv.clientY, rect);
+      stroke.points = [stroke.points[0], endPt];
+      updateActiveStrokeDom(stroke);
+      return;
+    }
+
+    if (strokeSnappedRef.current) {
+      if (stroke.shape === 'line') {
+        const lastEv = eventsToProcess[eventsToProcess.length - 1];
+        stroke.points = [stroke.points[0], getPointFromClient(lastEv.clientX, lastEv.clientY, rect)];
+        updateActiveStrokeDom(stroke);
+      }
+      return;
+    }
+
     let added = false;
+    let latestPt = stroke.points[stroke.points.length - 1];
     for (const ev of eventsToProcess) {
       const pt = getPointFromClient(ev.clientX, ev.clientY, rect);
       const last = stroke.points[stroke.points.length - 1];
       if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 1.5) {
         stroke.points.push(pt);
+        latestPt = pt;
         added = true;
       }
     }
     if (added) {
-      redrawCanvas(strokesRef.current, stroke);
+      updateActiveStrokeDom(stroke);
+      if (stroke.tool === 'pen' && stroke.points.length >= 6) {
+        const anchor = holdAnchorRef.current;
+        if (!anchor || Math.hypot(latestPt.x - anchor.x, latestPt.y - anchor.y) >= 5) {
+          holdAnchorRef.current = latestPt;
+          clearHoldTimer();
+          holdTimerRef.current = window.setTimeout(() => {
+            const curStroke = drawingStrokeRef.current;
+            if (!curStroke || curStroke.tool !== 'pen' || strokeSnappedRef.current) return;
+            const snapped = trySnapStroke(curStroke.points);
+            if (snapped) {
+              strokeSnappedRef.current = true;
+              curStroke.shape = snapped.shape;
+              curStroke.points = snapped.points;
+              updateActiveStrokeDom(curStroke);
+              setSnapToast(true);
+              window.setTimeout(() => setSnapToast(false), 1400);
+            }
+          }, 480);
+        }
+      }
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    clearHoldTimer();
     if (isViewer) return;
     if (e.pointerType === 'touch') {
       activeTouchesRef.current.delete(e.pointerId);
@@ -714,6 +1051,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
     }
     if (e.pointerType === 'pen') {
       activePenRef.current = false;
+      setStylusEraserVisual(false);
       if (penOnly) {
         e.currentTarget.style.touchAction = 'pan-x pan-y';
       }
@@ -731,6 +1069,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
     if (!drawingStrokeRef.current) return;
     const finished = drawingStrokeRef.current;
     drawingStrokeRef.current = null;
+    updateActiveStrokeDom(null);
     pushUndoSnapshot(strokesRef.current);
     const next = [...strokesRef.current, finished];
     strokesRef.current = next;
@@ -738,10 +1077,11 @@ export const PersonalScratchpad: React.FC<Props> = ({
     schedulePersist(textNote, next, extraHeight);
   };
 
-  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerLeave = (e: React.PointerEvent<SVGSVGElement>) => {
     if (isViewer) return;
     if (e.pointerType === 'pen' && !drawingStrokeRef.current && !isErasingRef.current) {
       activePenRef.current = false;
+      setStylusEraserVisual(false);
       if (penOnly) {
         e.currentTarget.style.touchAction = 'pan-x pan-y';
       }
@@ -802,24 +1142,22 @@ export const PersonalScratchpad: React.FC<Props> = ({
         }
         return mx;
       }, 0);
+      const maxImgY = imagesRef.current.reduce((mx, im) => Math.max(mx, im.y + im.h), 0);
       exportHeight = Math.max(
         420,
         meas.offsetHeight + extraHeight,
-        Math.ceil(maxStrokeY + 40)
+        Math.ceil(Math.max(maxStrokeY, maxImgY) + 40)
       );
       document.body.removeChild(meas);
     }
 
-    const offscreen = document.createElement('canvas');
-    const pdfScale = Math.min(2, 12000 / Math.max(1, exportHeight));
-    offscreen.width = Math.round(LOGICAL_WIDTH * pdfScale);
-    offscreen.height = Math.round(exportHeight * pdfScale);
-    const octx = offscreen.getContext('2d');
-    if (octx) {
-      octx.setTransform(pdfScale, 0, 0, pdfScale, 0, 0);
-      drawStrokesToContext(octx, strokesRef.current, false);
-    }
-    const pngUrl = offscreen.toDataURL('image/png');
+    const strokeSvgMarkup = buildSvgMarkupForPdf(strokesRef.current, exportHeight);
+    const imagesHtml = imagesRef.current
+      .map(
+        (im) =>
+          `<img src="${im.dataUrl}" style="position:absolute; left:${im.x}px; top:${im.y}px; width:${im.w}px; height:${im.h}px; border-radius:8px; border:1px solid #d6d3d1; z-index:5; pointer-events:none;" />`
+      )
+      .join('');
 
     const headStyles = Array.from(document.querySelectorAll('style, link[rel="stylesheet"]'))
       .map((el) => el.outerHTML)
@@ -870,7 +1208,8 @@ export const PersonalScratchpad: React.FC<Props> = ({
         <div style="height:${extraHeight}px; border-top:1px dashed #d6d3d1; padding:8px 16px; background-image:repeating-linear-gradient(to bottom, transparent 0px, transparent 27px, rgba(120,113,108,0.22) 27px, rgba(120,113,108,0.22) 28px);">
           <span style="font-size:11px; color:#a8a29e;">Ek Serbest Çizim & Not Alanı</span>
         </div>
-        <img id="stroke-img" class="stroke-layer" src="${pngUrl}" />
+        ${imagesHtml}
+        ${strokeSvgMarkup}
       </div>
       ${
         textNote.trim()
@@ -896,13 +1235,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
       }
     };
 
-    const img = doc.getElementById('stroke-img') as HTMLImageElement | null;
-    if (img && !img.complete) {
-      img.onload = triggerPrint;
-      img.onerror = triggerPrint;
-    } else {
-      setTimeout(triggerPrint, 250);
-    }
+    setTimeout(triggerPrint, 120);
   };
 
   const openShareModal = () => {
@@ -958,6 +1291,46 @@ export const PersonalScratchpad: React.FC<Props> = ({
 
   const activeSwatches = tool === 'highlighter' ? HIGHLIGHTER_COLORS : PEN_COLORS;
   const activeColor = tool === 'highlighter' ? highlightColor : penColor;
+
+  const renderedStrokes = useMemo(() => {
+    return strokes.map((s, idx) => {
+      if (s.tool === 'eraser' || s.eraser || !s.points || s.points.length === 0) {
+        return null;
+      }
+      const isHl = s.tool === 'highlighter';
+      const isDefaultBlack = !isHl && s.color === '#1c1917';
+      if (s.points.length === 1) {
+        const p = s.points[0];
+        const r = Math.max(0.8, s.width / 2);
+        return (
+          <circle
+            key={idx}
+            cx={p.x}
+            cy={p.y}
+            r={r}
+            pointerEvents="none"
+            fill={isDefaultBlack ? undefined : s.color}
+            fillOpacity={isHl ? 0.34 : 1}
+            className={isDefaultBlack ? 'fill-[#1c1917] dark:fill-[#e7e5e4]' : undefined}
+          />
+        );
+      }
+      return (
+        <path
+          key={idx}
+          d={buildCombinedStrokeD(s)}
+          pointerEvents="none"
+          fill="none"
+          stroke={isDefaultBlack ? undefined : s.color}
+          strokeWidth={s.width}
+          strokeOpacity={isHl ? 0.34 : 1}
+          strokeLinecap={isHl ? 'butt' : 'round'}
+          strokeLinejoin="round"
+          className={isDefaultBlack ? 'stroke-[#1c1917] dark:stroke-[#e7e5e4]' : undefined}
+        />
+      );
+    });
+  }, [strokes]);
 
   if (effectiveReadMode) {
     return (
@@ -1129,10 +1502,23 @@ export const PersonalScratchpad: React.FC<Props> = ({
             </button>
             <button
               type="button"
-              onClick={() => setTool('eraser')}
-              title="Obje Silgisi (Dokunduğun çizgiyi siler)"
+              onClick={() => setTool('arrow')}
+              title="Düz Ok Çiz"
               className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
-                tool === 'eraser'
+                tool === 'arrow'
+                  ? 'bg-white text-clinic-teal shadow-sm dark:bg-stone-900'
+                  : 'text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              <ArrowUpRight className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Ok</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTool('eraser')}
+              title="Obje Silgisi (Dokunduğun çizgiyi siler — Kalem yan düğmesiyle anlık silgi)"
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
+                tool === 'eraser' || stylusButtonErasing
                   ? 'bg-amber-100 text-amber-900 shadow-sm dark:bg-amber-950 dark:text-amber-200'
                   : 'text-stone-600 dark:text-stone-300'
               }`}
@@ -1142,7 +1528,34 @@ export const PersonalScratchpad: React.FC<Props> = ({
             </button>
           </div>
 
-          {(tool === 'pen' || tool === 'highlighter') && (
+          <input
+            ref={imgInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) pinImageBlob(f).catch(() => undefined);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => imgInputRef.current?.click()}
+            title="Görsel veya ekran görüntüsü ekle (Ctrl+V ile de yapıştırabilirsin)"
+            className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 font-semibold text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+          >
+            <ImagePlus className="h-3.5 w-3.5 text-clinic-teal" />
+            <span className="hidden sm:inline">Görsel</span>
+          </button>
+
+          {snapToast && (
+            <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-clinic-teal dark:bg-emerald-950/60 dark:text-emerald-300">
+              Şekil düzeltildi
+            </span>
+          )}
+
+          {(tool === 'pen' || tool === 'highlighter' || tool === 'arrow') && (
             <>
               <div className="flex items-center gap-1.5">
                 {activeSwatches.map((c) => (
@@ -1338,14 +1751,159 @@ export const PersonalScratchpad: React.FC<Props> = ({
               </span>
             </div>
 
-            <canvas
-              ref={canvasRef}
+            {/* Yapıştırılmış Görseller Katmanı (zIndex: 5) */}
+            <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 5 }}>
+              {images.map((im) => (
+                <img
+                  key={im.id}
+                  src={im.dataUrl}
+                  alt="Ekli görsel"
+                  draggable={false}
+                  style={{
+                    position: 'absolute',
+                    left: `${im.x}px`,
+                    top: `${im.y}px`,
+                    width: `${im.w}px`,
+                    height: `${im.h}px`,
+                    borderRadius: '8px',
+                    border: '1px solid rgba(120,113,108,0.35)',
+                    objectFit: 'contain',
+                  }}
+                />
+              ))}
+            </div>
+
+            {!isViewer && images.length > 0 && (
+              <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 12 }}>
+                {images.map((im) => (
+                  <div
+                    key={im.id}
+                    style={{
+                      position: 'absolute',
+                      left: `${im.x}px`,
+                      top: `${Math.max(0, im.y - 24)}px`,
+                      pointerEvents: 'auto',
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-stone-300 bg-white/95 px-1.5 py-0.5 text-[10px] font-semibold text-stone-700 shadow-sm dark:border-stone-700 dark:bg-stone-900/95 dark:text-stone-200"
+                  >
+                    <button
+                      type="button"
+                      title="Görseli sürükle"
+                      onPointerDown={(ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        draggingImgRef.current = {
+                          id: im.id,
+                          startClientX: ev.clientX,
+                          startClientY: ev.clientY,
+                          origX: im.x,
+                          origY: im.y,
+                        };
+                        const onMove = (me: PointerEvent) => {
+                          const d = draggingImgRef.current;
+                          if (!d) return;
+                          const dx = (me.clientX - d.startClientX) / Math.max(0.35, effectiveScale);
+                          const dy = (me.clientY - d.startClientY) / Math.max(0.35, effectiveScale);
+                          const updated = imagesRef.current.map((item) =>
+                            item.id === d.id
+                              ? {
+                                  ...item,
+                                  x: Math.max(0, Math.min(LOGICAL_WIDTH - item.w, Math.round(d.origX + dx))),
+                                  y: Math.max(0, Math.round(d.origY + dy)),
+                                }
+                              : item
+                          );
+                          imagesRef.current = updated;
+                          setImages(updated);
+                        };
+                        const onUp = () => {
+                          window.removeEventListener('pointermove', onMove);
+                          window.removeEventListener('pointerup', onUp);
+                          draggingImgRef.current = null;
+                          schedulePersist(textNote, strokesRef.current, extraHeight, imagesRef.current);
+                        };
+                        window.addEventListener('pointermove', onMove);
+                        window.addEventListener('pointerup', onUp);
+                      }}
+                      className="cursor-move rounded p-0.5 hover:bg-stone-100 dark:hover:bg-stone-800"
+                    >
+                      <Move className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      title="Küçült"
+                      onClick={() => {
+                        const updated = imagesRef.current.map((item) =>
+                          item.id === im.id
+                            ? {
+                                ...item,
+                                w: Math.max(80, Math.round(item.w * 0.85)),
+                                h: Math.max(50, Math.round(item.h * 0.85)),
+                              }
+                            : item
+                        );
+                        imagesRef.current = updated;
+                        setImages(updated);
+                        schedulePersist(textNote, strokesRef.current, extraHeight, updated);
+                      }}
+                      className="rounded px-1 hover:bg-stone-100 dark:hover:bg-stone-800"
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      title="Büyüt"
+                      onClick={() => {
+                        const updated = imagesRef.current.map((item) =>
+                          item.id === im.id
+                            ? {
+                                ...item,
+                                w: Math.min(LOGICAL_WIDTH - 20, Math.round(item.w * 1.15)),
+                                h: Math.round(item.h * 1.15),
+                              }
+                            : item
+                        );
+                        imagesRef.current = updated;
+                        setImages(updated);
+                        schedulePersist(textNote, strokesRef.current, extraHeight, updated);
+                      }}
+                      className="rounded px-1 hover:bg-stone-100 dark:hover:bg-stone-800"
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      title="Görseli sil"
+                      onClick={() => {
+                        const updated = imagesRef.current.filter((item) => item.id !== im.id);
+                        imagesRef.current = updated;
+                        setImages(updated);
+                        schedulePersist(textNote, strokesRef.current, extraHeight, updated);
+                      }}
+                      className="rounded p-0.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <svg
+              ref={svgRef}
+              viewBox={`0 0 ${LOGICAL_WIDTH} ${logicalHeight}`}
+              width={LOGICAL_WIDTH}
+              height={logicalHeight}
+              shapeRendering="geometricPrecision"
               onPointerEnter={handlePointerEnter}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
               onPointerLeave={handlePointerLeave}
+              onContextMenu={(e) => {
+                if (!isViewer) e.preventDefault();
+              }}
               style={{
                 position: 'absolute',
                 inset: 0,
@@ -1357,11 +1915,20 @@ export const PersonalScratchpad: React.FC<Props> = ({
                 cursor:
                   isViewer || tool === 'scroll'
                     ? 'text'
-                    : tool === 'eraser'
+                    : tool === 'eraser' || stylusButtonErasing
                       ? 'cell'
                       : 'crosshair',
               }}
-            />
+            >
+              {renderedStrokes}
+              <path
+                ref={activePathRef}
+                pointerEvents="none"
+                fill="none"
+                strokeLinejoin="round"
+                visibility="hidden"
+              />
+            </svg>
           </div>
         </div>
       </div>

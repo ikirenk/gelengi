@@ -20,6 +20,39 @@ const examDateSchema = z.object({
   exam_end_date: z.string().trim().regex(dateRegex, 'Geçersiz bitiş tarihi (YYYY-AA-GG).').default(''),
 });
 
+const timeFieldSchema = z.string().trim().max(10);
+
+const updateTopicScheduleSchema = z.object({
+  title: z.string().trim().min(2, 'Konu adı en az 2 karakter olmalı.').max(200).optional(),
+  course_id: z.number().int().positive().optional(),
+  week_number: z.number().int().min(1).max(52).optional(),
+  day_of_week: z.number().int().min(1).max(7).optional(),
+  lesson_date: z.string().trim().regex(dateRegex, 'Geçersiz ders tarihi (YYYY-AA-GG).').optional(),
+  start_time: timeFieldSchema.optional(),
+  end_time: timeFieldSchema.optional(),
+  lecture_hours: z.number().int().min(1).max(12).optional(),
+  requires_qr: z.boolean().optional(),
+});
+
+const swapTopicScheduleSchema = z.object({
+  topic_a_id: z.number().int().positive(),
+  topic_b_id: z.number().int().positive(),
+});
+
+const createTopicSchema = z.object({
+  course_id: z.number().int().positive().optional(),
+  course_name: z.string().trim().max(120).optional(),
+  title: z.string().trim().min(2, 'Konu adı en az 2 karakter olmalı.').max(200),
+  week_number: z.number().int().min(1).max(52).optional().default(1),
+  day_of_week: z.number().int().min(1).max(7).optional(),
+  lesson_date: z.string().trim().regex(dateRegex, 'Geçersiz ders tarihi (YYYY-AA-GG).').optional().default(''),
+  start_time: timeFieldSchema.optional().default(''),
+  end_time: timeFieldSchema.optional().default(''),
+  lecture_hours: z.number().int().min(1).max(12).optional().default(1),
+  requires_qr: z.boolean().optional().default(true),
+  is_high_yield: z.boolean().optional().default(false),
+});
+
 const COURSE_PALETTE = [
   '#0F6B5E',
   '#C87D32',
@@ -495,6 +528,302 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
       .prepare('SELECT id, code, name, kind, sort_order, exam_start_date, exam_end_date FROM terms WHERE id = ?')
       .get(termId);
     res.json({ term });
+  });
+
+  // Moderatör / Admin: Tek dersin tarih, saat, başlık veya branşını güncelle
+  router.patch('/topics/:id/schedule', requireAuth, (req, res) => {
+    const topicId = Number(req.params.id);
+    const existing = db
+      .prepare(
+        `
+        SELECT t.*, c.term_id
+        FROM topics t
+        JOIN courses c ON c.id = t.course_id
+        WHERE t.id = ?
+      `
+      )
+      .get(topicId) as
+      | {
+          id: number;
+          course_id: number;
+          term_id: number;
+          title: string;
+          week_number: number;
+          day_of_week: number;
+          lesson_date: string;
+          start_time: string;
+          end_time: string;
+          lecture_hours: number;
+          requires_qr: number;
+        }
+      | undefined;
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Ders konusu bulunamadı.' });
+    }
+    if (!hasTermRole(req.user, existing.term_id, ['moderator'])) {
+      return res.status(403).json({
+        error: 'Ders programını düzenleme yetkisi yalnızca ilgili dönem moderatörüne veya admine aittir.',
+      });
+    }
+
+    const parsed = updateTopicScheduleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz ders programı verisi.' });
+    }
+
+    const data = parsed.data;
+    let nextCourseId = existing.course_id;
+    if (data.course_id !== undefined) {
+      const targetCourse = db
+        .prepare('SELECT id FROM courses WHERE id = ? AND term_id = ?')
+        .get(data.course_id, existing.term_id);
+      if (!targetCourse) {
+        return res.status(400).json({ error: 'Seçilen ders/branş bu döneme ait değil.' });
+      }
+      nextCourseId = data.course_id;
+    }
+
+    const nextDate = data.lesson_date !== undefined ? data.lesson_date : existing.lesson_date;
+    let nextDay = data.day_of_week !== undefined ? data.day_of_week : existing.day_of_week;
+    if (data.lesson_date !== undefined && data.lesson_date && data.day_of_week === undefined) {
+      nextDay = parseDayOfWeek('', data.lesson_date);
+    }
+
+    const nextStart =
+      data.start_time !== undefined
+        ? data.start_time === ''
+          ? ''
+          : normalizeTime(data.start_time) || existing.start_time
+        : existing.start_time;
+    const nextEnd =
+      data.end_time !== undefined
+        ? data.end_time === ''
+          ? ''
+          : normalizeTime(data.end_time) || existing.end_time
+        : existing.end_time;
+    const nextTitle = data.title !== undefined ? data.title : existing.title;
+    const nextWeek = data.week_number !== undefined ? data.week_number : existing.week_number;
+    const nextHours = data.lecture_hours !== undefined ? data.lecture_hours : existing.lecture_hours;
+    const nextQr =
+      data.requires_qr !== undefined ? (data.requires_qr ? 1 : 0) : existing.requires_qr;
+
+    db.prepare(
+      `
+      UPDATE topics
+      SET
+        course_id = ?,
+        title = ?,
+        week_number = ?,
+        day_of_week = ?,
+        lesson_date = ?,
+        start_time = ?,
+        end_time = ?,
+        lecture_hours = ?,
+        requires_qr = ?,
+        updated_at = datetime('now')
+      WHERE id = ?
+    `
+    ).run(
+      nextCourseId,
+      nextTitle,
+      nextWeek,
+      nextDay,
+      nextDate,
+      nextStart,
+      nextEnd,
+      nextHours,
+      nextQr,
+      topicId
+    );
+
+    logAudit(db, {
+      action: 'curriculum.topic_schedule_updated',
+      actorId: req.user!.id,
+      actorRole: primaryRoleLabel(req.user!),
+      targetType: 'topic',
+      targetId: topicId,
+      meta: {
+        lesson_date: nextDate,
+        start_time: nextStart,
+        end_time: nextEnd,
+        week_number: nextWeek,
+        day_of_week: nextDay,
+      },
+    });
+
+    const updated = db.prepare('SELECT * FROM topics WHERE id = ?').get(topicId);
+    res.json({ topic: updated });
+  });
+
+  // Moderatör / Admin: Aynı veya farklı saatteki iki dersin tarih ve saatini yer değiştir
+  router.post('/topics/swap-schedule', requireAuth, (req, res) => {
+    const parsed = swapTopicScheduleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz takas isteği.' });
+    }
+    const { topic_a_id, topic_b_id } = parsed.data;
+    if (topic_a_id === topic_b_id) {
+      return res.status(400).json({ error: 'Takas için iki farklı ders seçilmelidir.' });
+    }
+
+    const getRow = db.prepare(
+      `
+      SELECT t.id, t.week_number, t.day_of_week, t.lesson_date, t.start_time, t.end_time, t.schedule_order, c.term_id
+      FROM topics t
+      JOIN courses c ON c.id = t.course_id
+      WHERE t.id = ?
+    `
+    );
+    const a = getRow.get(topic_a_id) as
+      | {
+          id: number;
+          week_number: number;
+          day_of_week: number;
+          lesson_date: string;
+          start_time: string;
+          end_time: string;
+          schedule_order: number;
+          term_id: number;
+        }
+      | undefined;
+    const b = getRow.get(topic_b_id) as typeof a;
+
+    if (!a || !b) {
+      return res.status(404).json({ error: 'Takas edilecek derslerden biri bulunamadı.' });
+    }
+    if (a.term_id !== b.term_id) {
+      return res.status(400).json({ error: 'Yalnızca aynı dönem/staj içindeki dersler takas edilebilir.' });
+    }
+    if (!hasTermRole(req.user, a.term_id, ['moderator'])) {
+      return res.status(403).json({
+        error: 'Derslerin saatini değiştirme yetkisi yalnızca dönem moderatörüne veya admine aittir.',
+      });
+    }
+
+    const updateSlot = db.prepare(
+      `
+      UPDATE topics
+      SET week_number = ?, day_of_week = ?, lesson_date = ?, start_time = ?, end_time = ?, schedule_order = ?, updated_at = datetime('now')
+      WHERE id = ?
+    `
+    );
+    const tx = db.transaction(() => {
+      updateSlot.run(b.week_number, b.day_of_week, b.lesson_date, b.start_time, b.end_time, b.schedule_order, a.id);
+      updateSlot.run(a.week_number, a.day_of_week, a.lesson_date, a.start_time, a.end_time, a.schedule_order, b.id);
+    });
+    tx();
+
+    logAudit(db, {
+      action: 'curriculum.topics_swapped',
+      actorId: req.user!.id,
+      actorRole: primaryRoleLabel(req.user!),
+      targetType: 'topic',
+      targetId: a.id,
+      meta: { topic_a_id: a.id, topic_b_id: b.id },
+    });
+
+    res.json({ ok: true, swapped: [a.id, b.id] });
+  });
+
+  // Moderatör / Admin: Programa yeni ders veya aynı saate 2. eşzamanlı ders ekle
+  router.post('/terms/:termId/topics', requireAuth, (req, res) => {
+    const termId = Number(req.params.termId);
+    if (!hasTermRole(req.user, termId, ['moderator'])) {
+      return res.status(403).json({
+        error: 'Programa ders ekleme yetkisi yalnızca ilgili dönem moderatörüne veya admine aittir.',
+      });
+    }
+    const term = db.prepare('SELECT id FROM terms WHERE id = ?').get(termId);
+    if (!term) {
+      return res.status(404).json({ error: 'Dönem veya staj bulunamadı.' });
+    }
+
+    const parsed = createTopicSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz ders bilgisi.' });
+    }
+    const data = parsed.data;
+
+    let courseId = data.course_id;
+    if (courseId) {
+      const c = db.prepare('SELECT id FROM courses WHERE id = ? AND term_id = ?').get(courseId, termId);
+      if (!c) {
+        return res.status(400).json({ error: 'Seçilen branş bu döneme ait değil.' });
+      }
+    } else {
+      const cName = (data.course_name || 'Genel').trim();
+      const existingCourse = db
+        .prepare('SELECT id FROM courses WHERE term_id = ? AND LOWER(name) = LOWER(?)')
+        .get(termId, cName) as { id: number } | undefined;
+      if (existingCourse) {
+        courseId = existingCourse.id;
+      } else {
+        const cntRow = db
+          .prepare('SELECT COUNT(*) AS cnt FROM courses WHERE term_id = ?')
+          .get(termId) as { cnt: number };
+        const color = COURSE_PALETTE[cntRow.cnt % COURSE_PALETTE.length];
+        const cInfo = db
+          .prepare('INSERT INTO courses (term_id, name, color, sort_order) VALUES (?, ?, ?, ?)')
+          .run(termId, cName, color, cntRow.cnt + 1);
+        courseId = Number(cInfo.lastInsertRowid);
+      }
+    }
+
+    const dayOfWeek =
+      data.day_of_week !== undefined
+        ? data.day_of_week
+        : data.lesson_date
+          ? parseDayOfWeek('', data.lesson_date)
+          : 1;
+    const startTime = data.start_time ? normalizeTime(data.start_time) : '';
+    const endTime = data.end_time ? normalizeTime(data.end_time) : '';
+    const maxOrder = db
+      .prepare(
+        'SELECT COALESCE(MAX(t.schedule_order), 0) AS mx FROM topics t JOIN courses c ON c.id = t.course_id WHERE c.term_id = ?'
+      )
+      .get(termId) as { mx: number };
+
+    const info = db
+      .prepare(
+        `
+        INSERT INTO topics (
+          course_id, week_number, day_of_week, schedule_order, lecture_hours,
+          lesson_date, start_time, end_time, requires_qr, title, is_high_yield
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `
+      )
+      .run(
+        courseId,
+        data.week_number,
+        dayOfWeek,
+        maxOrder.mx + 1,
+        data.lecture_hours,
+        data.lesson_date,
+        startTime,
+        endTime,
+        data.requires_qr ? 1 : 0,
+        data.title,
+        data.is_high_yield ? 1 : 0
+      );
+
+    const newTopicId = Number(info.lastInsertRowid);
+    logAudit(db, {
+      action: 'curriculum.topic_created',
+      actorId: req.user!.id,
+      actorRole: primaryRoleLabel(req.user!),
+      targetType: 'topic',
+      targetId: newTopicId,
+      meta: {
+        term_id: termId,
+        lesson_date: data.lesson_date,
+        start_time: startTime,
+        end_time: endTime,
+      },
+    });
+
+    const created = db.prepare('SELECT * FROM topics WHERE id = ?').get(newTopicId);
+    res.status(201).json({ topic: created });
   });
 
   return router;

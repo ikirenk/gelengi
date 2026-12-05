@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
   BarChart3,
   BookOpen,
@@ -10,7 +11,9 @@ import {
   ClipboardList,
   Download,
   Edit3,
+  FileJson,
   Flame,
+  ListMusic,
   Mic,
   RotateCcw,
   Sparkles,
@@ -19,11 +22,15 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../api';
+import { BackupExportModal } from '../components/BackupExportModal';
+import { MistakeNotebookModal } from '../components/MistakeNotebookModal';
 import { MockExamModal } from '../components/MockExamModal';
+import { StudyPlaylistsModal } from '../components/StudyPlaylistsModal';
 import {
   canUserModerateTerm,
   getAnonActivityMap,
   getAnonBookmarks,
+  getAnonMistakes,
   getAnonOralSm2Map,
   getAnonSm2Map,
   getAnonTopicProgress,
@@ -172,6 +179,10 @@ export const DashboardPage: React.FC<Props> = ({
   const [offlineBusy, setOfflineBusy] = useState(false);
   const [mockExamOpen, setMockExamOpen] = useState(false);
   const [favModalOpen, setFavModalOpen] = useState(false);
+  const [mistakesOpen, setMistakesOpen] = useState(false);
+  const [mistakeCount, setMistakeCount] = useState(0);
+  const [playlistsOpen, setPlaylistsOpen] = useState(false);
+  const [backupOpen, setBackupOpen] = useState(false);
   const [favorites, setFavorites] = useState<{
     topics: Array<{ id: number; title: string; course_name?: string }>;
     flashcards: Array<{ id: number; front: string; back: string; topic_id: number | null; deck_name?: string }>;
@@ -336,6 +347,16 @@ export const DashboardPage: React.FC<Props> = ({
     window.addEventListener('gelengi:activity-changed', onChanged);
     return () => window.removeEventListener('gelengi:activity-changed', onChanged);
   }, [user?.id]);
+
+  useEffect(() => {
+    if (user) {
+      apiFetch<{ unresolved_count: number }>('/api/notes/mistakes')
+        .then((res) => setMistakeCount(res.unresolved_count || 0))
+        .catch(() => undefined);
+    } else {
+      setMistakeCount(getAnonMistakes().filter((m) => m.resolved === 0).length);
+    }
+  }, [user?.id, mockExamOpen]);
 
   useEffect(() => {
     if (!activeTerm) {
@@ -693,6 +714,35 @@ export const DashboardPage: React.FC<Props> = ({
             >
               <Award className="h-3.5 w-3.5 text-clinic-amber" />
               Süreli Deneme
+            </button>
+            <button
+              type="button"
+              onClick={() => setMistakesOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs font-semibold text-rose-800 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 text-rose-600" />
+              Hata Defteri
+              {mistakeCount > 0 && (
+                <span className="rounded-full bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  {mistakeCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlaylistsOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:border-clinic-teal dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+            >
+              <ListMusic className="h-3.5 w-3.5 text-clinic-teal" />
+              Çalışma Listeleri
+            </button>
+            <button
+              type="button"
+              onClick={() => setBackupOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:border-clinic-teal dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+            >
+              <FileJson className="h-3.5 w-3.5 text-clinic-teal" />
+              Yedekle / .MD
             </button>
             {activeTerm && (
               <button
@@ -1234,8 +1284,30 @@ export const DashboardPage: React.FC<Props> = ({
       <MockExamModal
         open={mockExamOpen}
         onClose={() => setMockExamOpen(false)}
+        user={user}
         activeTerm={activeTerm}
         onOpenTopic={onOpenTopic}
+      />
+
+      <MistakeNotebookModal
+        open={mistakesOpen}
+        onClose={() => setMistakesOpen(false)}
+        user={user}
+        onOpenTopic={onOpenTopic}
+        onUnresolvedCountChanged={setMistakeCount}
+      />
+
+      <StudyPlaylistsModal
+        open={playlistsOpen}
+        onClose={() => setPlaylistsOpen(false)}
+        user={user}
+        onOpenTopic={onOpenTopic}
+      />
+
+      <BackupExportModal
+        open={backupOpen}
+        onClose={() => setBackupOpen(false)}
+        user={user}
       />
 
       {favModalOpen && (

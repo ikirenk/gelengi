@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Award, CheckCircle2, Clock, Play, RotateCcw, X, XCircle } from 'lucide-react';
 import { apiFetch } from '../api';
-import type { Flashcard, Term } from '../types';
+import { recordAnonMistake } from '../storage';
+import type { Flashcard, Term, User } from '../types';
 
 interface Props {
   open: boolean;
   onClose: () => void;
+  user?: User | null;
   activeTerm: Term | null;
   onOpenTopic: (topicId: number) => void;
 }
@@ -15,7 +17,7 @@ interface AnswerRecord {
   correct: boolean;
 }
 
-export const MockExamModal: React.FC<Props> = ({ open, onClose, activeTerm, onOpenTopic }) => {
+export const MockExamModal: React.FC<Props> = ({ open, onClose, user, activeTerm, onOpenTopic }) => {
   const [questionCount, setQuestionCount] = useState(20);
   const [minutesLimit, setMinutesLimit] = useState(20);
   const [highYieldOnly, setHighYieldOnly] = useState(false);
@@ -86,6 +88,22 @@ export const MockExamModal: React.FC<Props> = ({ open, onClose, activeTerm, onOp
   const recordAnswer = (correct: boolean) => {
     const current = cards[idx];
     if (!current) return;
+    if (!correct) {
+      if (user) {
+        apiFetch('/api/notes/mistakes', {
+          method: 'POST',
+          body: JSON.stringify({ item_type: 'flashcard', item_id: current.id }),
+        }).catch(() => undefined);
+      } else {
+        recordAnonMistake('flashcard', current.id, {
+          prompt: current.front,
+          answer: current.back,
+          explanation: current.explanation,
+          topic_id: current.topic_id,
+          topic_title: current.topic_title,
+        });
+      }
+    }
     const nextAnswers = [...answers, { card: current, correct }];
     setAnswers(nextAnswers);
     setRevealed(false);

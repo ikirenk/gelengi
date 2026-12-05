@@ -29,6 +29,7 @@ import {
   getAnonSm2Map,
   getAnonTopicProgress,
   recordAnonActivity,
+  recordAnonMistake,
   setAnonSm2State,
   toggleAnonBookmark,
 } from '../storage';
@@ -405,6 +406,15 @@ export const FlashcardsPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic 
     if (!user) {
       setAnonSm2State(card.id, res.review);
       recordAnonActivity('card', 1);
+      if (quality === 1) {
+        recordAnonMistake('flashcard', card.id, {
+          prompt: card.front,
+          answer: card.back,
+          explanation: card.explanation,
+          topic_id: card.topic_id,
+          topic_title: card.topic_title,
+        });
+      }
     }
 
     loadStats(decks).catch(() => undefined);

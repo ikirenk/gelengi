@@ -846,5 +846,176 @@ describe('Gelengi API entegrasyon testleri', () => {
     expect(activityRes.body.days.length).toBe(60);
     expect(activityRes.body.streak_days).toBeGreaterThanOrEqual(1);
     expect(activityRes.body.today_minutes).toBeGreaterThanOrEqual(25);
+
+    // Hata Defteri: quality=1 ile otomatik eklenmeli, ipucu ve çözüm güncellenmeli
+    const mistakesRes = await request(app)
+      .get('/api/notes/mistakes')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(mistakesRes.status).toBe(200);
+    expect(mistakesRes.body.unresolved_count).toBeGreaterThanOrEqual(1);
+    const flashMistake = mistakesRes.body.mistakes.find(
+      (m: { item_type: string; item_id: number }) => m.item_type === 'flashcard' && m.item_id === 1
+    );
+    expect(flashMistake).toBeTruthy();
+
+    const patchMistake = await request(app)
+      .patch(`/api/notes/mistakes/${flashMistake.id}`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ reason_note: 'McBurney vs Rovsing ayrımına dikkat et', resolved: true });
+    expect(patchMistake.status).toBe(200);
+    expect(patchMistake.body.mistake.reason_note).toBe('McBurney vs Rovsing ayrımına dikkat et');
+    expect(patchMistake.body.mistake.resolved).toBe(1);
+
+    // Çalışma Listeleri (Playlist) oluşturma, öğe ekleme, paylaşım kodu ve silme
+    const plCreate = await request(app)
+      .post('/api/notes/playlists')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ title: 'Cuma Sözlüsü Son Tekrar', description: 'Acil konular', is_shared: true });
+    expect(plCreate.status).toBe(201);
+    const playlistId = plCreate.body.playlist.id;
+    const shareCode = plCreate.body.playlist.share_code;
+    expect(shareCode).toBeTruthy();
+
+    const plAddTopic = await request(app)
+      .post(`/api/notes/playlists/${playlistId}/items`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ item_type: 'topic', item_id: 1 });
+    expect(plAddTopic.status).toBe(201);
+
+    const plAddCard = await request(app)
+      .post(`/api/notes/playlists/${playlistId}/items`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ item_type: 'flashcard', item_id: 1 });
+    expect(plAddCard.status).toBe(201);
+    expect(plAddCard.body.items.length).toBe(2);
+
+    const plShared = await request(app).get(`/api/notes/playlists/shared/${shareCode}`);
+    expect(plShared.status).toBe(200);
+    expect(plShared.body.playlist.title).toBe('Cuma Sözlüsü Son Tekrar');
+    expect(plShared.body.items.length).toBe(2);
+
+    const plDel = await request(app)
+      .delete(`/api/notes/playlists/${playlistId}`)
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(plDel.status).toBe(200);
+
+    // Tam Kişisel Yedek Dışa/İçe Aktarma (Export & Import)
+    const exportRes = await request(app)
+      .get('/api/notes/export')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(exportRes.status).toBe(200);
+    expect(exportRes.body.version).toBe(1);
+    expect(exportRes.body.personal_notes.length).toBeGreaterThanOrEqual(1);
+    expect(exportRes.body.bookmarks.length).toBeGreaterThanOrEqual(1);
+
+    const importRes = await request(app)
+      .post('/api/notes/import')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send(exportRes.body);
+    expect(importRes.status).toBe(200);
+    expect(importRes.body.ok).toBe(true);
+    expect(importRes.body.restored.personal_notes).toBeGreaterThanOrEqual(1);
+  });
+
+  it('moderatör ders programında tarih/saat değiştirebilir, aynı saate 2. ders ekleyebilir ve dersleri takas edebilir', async () => {
+    const modToken = await loginAs('demo_mod'); // Dönem 1 moderatörü
+    const studentToken = await loginAs('demo_ogrenci');
+
+    // Term 1'deki ilk kursu bul veya ekle
+    let term1Topics = db
+      .prepare(
+        'SELECT t.id, t.week_number, t.day_of_week, t.lesson_date, t.start_time, t.end_time FROM topics t JOIN courses c ON c.id = t.course_id WHERE c.term_id = 1 ORDER BY t.id ASC'
+      )
+      .all() as Array<{
+      id: number;
+      week_number: number;
+      day_of_week: number;
+      lesson_date: string;
+      start_time: string;
+      end_time: string;
+    }>;
+
+    if (term1Topics.length === 0) {
+      const firstCreate = await request(app)
+        .post('/api/curriculum/terms/1/topics')
+        .set('Authorization', `Bearer ${modToken}`)
+        .send({
+          course_name: 'Anatomi',
+          title: 'Üst Ekstremite Pleksusları',
+          week_number: 1,
+          lesson_date: '2026-04-06',
+          start_time: '09:00',
+          end_time: '10:00',
+          lecture_hours: 1,
+        });
+      expect(firstCreate.status).toBe(201);
+      term1Topics = [firstCreate.body.topic];
+    }
+
+    const topicAId = term1Topics[0].id;
+
+    // Normal öğrenci ders programını değiştiremez (403)
+    const forbidPatch = await request(app)
+      .patch(`/api/curriculum/topics/${topicAId}/schedule`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ lesson_date: '2026-04-07', start_time: '14:00' });
+    expect(forbidPatch.status).toBe(403);
+
+    const forbidCreate = await request(app)
+      .post('/api/curriculum/terms/1/topics')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ title: 'Yetkisiz Ders', course_name: 'Fizyoloji' });
+    expect(forbidCreate.status).toBe(403);
+
+    // Moderatör ilk dersin tarih ve saatini günceller
+    const patchRes = await request(app)
+      .patch(`/api/curriculum/topics/${topicAId}/schedule`)
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({
+        lesson_date: '2026-04-08',
+        start_time: '10:30',
+        end_time: '11:20',
+      });
+    expect(patchRes.status).toBe(200);
+    expect(patchRes.body.topic.lesson_date).toBe('2026-04-08');
+    expect(patchRes.body.topic.start_time).toBe('10:30');
+    expect(patchRes.body.topic.day_of_week).toBe(3); // 2026-04-08 Çarşamba
+
+    // Moderatör aynı tarih ve saate 2. eşzamanlı ders ekler
+    const concurrentCreate = await request(app)
+      .post('/api/curriculum/terms/1/topics')
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({
+        course_name: 'Histoloji',
+        title: 'Bağ Dokusu Pratiği (Grup B)',
+        week_number: 1,
+        lesson_date: '2026-04-08',
+        start_time: '10:30',
+        end_time: '11:20',
+        lecture_hours: 1,
+      });
+    expect(concurrentCreate.status).toBe(201);
+    const topicBId = concurrentCreate.body.topic.id;
+
+    // İki farklı slottaki dersin saatini takas etmeden önce B'yi başka saate alıp takas test et
+    await request(app)
+      .patch(`/api/curriculum/topics/${topicBId}/schedule`)
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({ lesson_date: '2026-04-09', start_time: '15:00', end_time: '15:50' });
+
+    const swapRes = await request(app)
+      .post('/api/curriculum/topics/swap-schedule')
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({ topic_a_id: topicAId, topic_b_id: topicBId });
+    expect(swapRes.status).toBe(200);
+
+    const sylRes = await request(app).get('/api/curriculum/terms/1/syllabus');
+    expect(sylRes.status).toBe(200);
+    const updatedA = sylRes.body.topics.find((t: { id: number }) => t.id === topicAId);
+    const updatedB = sylRes.body.topics.find((t: { id: number }) => t.id === topicBId);
+    expect(updatedA.lesson_date).toBe('2026-04-09');
+    expect(updatedA.start_time).toBe('15:00');
+    expect(updatedB.lesson_date).toBe('2026-04-08');
+    expect(updatedB.start_time).toBe('10:30');
   });
 });

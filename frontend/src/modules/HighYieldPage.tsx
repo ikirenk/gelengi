@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, Flame, Search, Zap } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, EyeOff, Flame, RotateCcw, Search, Zap } from 'lucide-react';
 import { apiFetch } from '../api';
-import { MarkdownBlock } from '../components/MarkdownBlock';
+import { ClozeProvider, MarkdownBlock } from '../components/MarkdownBlock';
 import type { Flashcard, Term } from '../types';
 
 interface HighYieldTopic {
@@ -26,6 +26,9 @@ export const HighYieldPage: React.FC<Props> = ({ activeTerm, onOpenTopic }) => {
   const [flashcards, setFlashcards] = useState<Flashcard[]>([]);
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set());
   const [searchQuery, setSearchQuery] = useState('');
+  const [clozeMode, setClozeMode] = useState(false);
+  const [clozeRevealSignal, setClozeRevealSignal] = useState(0);
+  const [clozeHideSignal, setClozeHideSignal] = useState(0);
 
   useEffect(() => {
     if (!activeTerm) return;
@@ -98,13 +101,46 @@ export const HighYieldPage: React.FC<Props> = ({ activeTerm, onOpenTopic }) => {
         </div>
 
         {topics.length > 0 && (
-          <button
-            type="button"
-            onClick={toggleAll}
-            className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-900 dark:hover:bg-stone-800"
-          >
-            {allExpanded ? 'Tümünü Kapat' : 'Tümünü Aç'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setClozeMode((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                clozeMode
+                  ? 'border-amber-400 bg-amber-100 text-amber-950 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200'
+                  : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200'
+              }`}
+            >
+              <EyeOff className="h-3.5 w-3.5" />
+              {clozeMode ? 'Aktif Hatırlama Açık' : 'Aktif Hatırlama (Gizle)'}
+            </button>
+            {clozeMode && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setClozeRevealSignal((s) => s + 1)}
+                  className="rounded-xl border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-clinic-teal dark:border-stone-700 dark:bg-stone-900"
+                >
+                  Hepsini Aç
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setClozeHideSignal((s) => s + 1)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Gizle
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={toggleAll}
+              className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-900 dark:hover:bg-stone-800"
+            >
+              {allExpanded ? 'Tümünü Kapat' : 'Tümünü Aç'}
+            </button>
+          </div>
         )}
       </div>
 
@@ -127,6 +163,7 @@ export const HighYieldPage: React.FC<Props> = ({ activeTerm, onOpenTopic }) => {
         </div>
       )}
 
+      <ClozeProvider active={clozeMode} revealSignal={clozeRevealSignal} hideSignal={clozeHideSignal}>
       <div className="space-y-2">
         {visibleTopics.map((t) => {
           const isOpen = expandedIds.has(t.id);
@@ -227,6 +264,7 @@ export const HighYieldPage: React.FC<Props> = ({ activeTerm, onOpenTopic }) => {
           );
         })}
       </div>
+      </ClozeProvider>
 
       {visibleFlashcards.length > 0 && (
         <section className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">

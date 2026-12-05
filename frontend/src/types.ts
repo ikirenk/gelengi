@@ -210,3 +210,94 @@ export interface SharedTopicNote {
   shared_at: string;
   updated_at: string;
 }
+
+export interface MistakeItem {
+  id: number | string;
+  item_type: 'flashcard' | 'oral';
+  item_id: number;
+  wrong_count: number;
+  reason_note: string;
+  resolved: number;
+  last_wrong_at: string;
+  prompt: string;
+  answer: string;
+  explanation?: string;
+  topic_id?: number | null;
+  topic_title?: string | null;
+  course_name?: string | null;
+  deck_name?: string | null;
+}
+
+export interface StudyPlaylist {
+  id: number;
+  title: string;
+  description: string;
+  is_shared: number;
+  share_code: string;
+  item_count?: number;
+  created_at: string;
+  updated_at?: string;
+  author_username?: string;
+}
+
+export interface StudyPlaylistItem {
+  row_id: number;
+  item_type: 'topic' | 'flashcard' | 'oral';
+  item_id: number;
+  sort_order: number;
+  added_at: string;
+  title: string;
+  course_name?: string | null;
+  topic_id?: number | null;
+  topic_title?: string | null;
+  answer?: string | null;
+  explanation?: string | null;
+}
+
+export interface StudyPlaylistDetail {
+  playlist: StudyPlaylist;
+  items: StudyPlaylistItem[];
+}
+
+export interface UserBackupPayload {
+  version: number;
+  exported_at: string;
+  username: string;
+  personal_notes: Array<{
+    topic_id: number;
+    topic_title?: string;
+    text_note: string;
+    strokes_json: string;
+    canvas_height: number;
+    updated_at?: string;
+  }>;
+  topic_progress: Array<{ topic_id: number; status: TopicStatus }>;
+  bookmarks: Array<{ item_type: 'topic' | 'flashcard' | 'oral'; item_id: number }>;
+  mistakes: Array<{
+    item_type: 'flashcard' | 'oral';
+    item_id: number;
+    wrong_count: number;
+    reason_note: string;
+    resolved: number;
+  }>;
+  flashcard_reviews: Array<{
+    flashcard_id: number;
+    ease_factor: number;
+    interval_days: number;
+    repetitions: number;
+    due_at: string;
+  }>;
+  oral_reviews: Array<{
+    oral_question_id: number;
+    ease_factor: number;
+    interval_days: number;
+    repetitions: number;
+    due_at: string;
+  }>;
+  study_activity_daily?: Array<{
+    activity_date: string;
+    cards_reviewed: number;
+    oral_reviewed: number;
+    study_minutes: number;
+  }>;
+}

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import type { ModuleContext } from '../../types.js';
@@ -12,14 +13,14 @@ const createNoteSchema = z.object({
 
 const personalNoteSchema = z.object({
   text_note: z.string().max(50000).default(''),
-  strokes_json: z.string().max(1500000).default('[]'),
+  strokes_json: z.string().max(4000000).default('[]'),
   canvas_height: z.number().int().min(320).max(12000).default(420),
 });
 
 const sharePersonalSchema = z.object({
   share_title: z.string().trim().max(120).optional().default(''),
   text_note: z.string().max(50000).optional(),
-  strokes_json: z.string().max(1500000).optional(),
+  strokes_json: z.string().max(4000000).optional(),
   canvas_height: z.number().int().min(320).max(12000).optional(),
 });
 
@@ -30,6 +31,96 @@ const minutesSchema = z.object({
 const bookmarkToggleSchema = z.object({
   item_type: z.enum(['topic', 'flashcard', 'oral']),
   item_id: z.number().int().positive(),
+});
+
+const mistakeCreateSchema = z.object({
+  item_type: z.enum(['flashcard', 'oral']),
+  item_id: z.number().int().positive(),
+  reason_note: z.string().max(500).optional(),
+});
+
+const mistakePatchSchema = z.object({
+  reason_note: z.string().max(500).optional(),
+  resolved: z.boolean().optional(),
+});
+
+const playlistCreateSchema = z.object({
+  title: z.string().trim().min(2, 'Liste adı en az 2 karakter olmalı.').max(100),
+  description: z.string().trim().max(300).optional().default(''),
+  is_shared: z.boolean().optional().default(false),
+});
+
+const playlistItemSchema = z.object({
+  item_type: z.enum(['topic', 'flashcard', 'oral']),
+  item_id: z.number().int().positive(),
+});
+
+const backupImportSchema = z.object({
+  personal_notes: z
+    .array(
+      z.object({
+        topic_id: z.number().int().positive(),
+        text_note: z.string().max(50000).default(''),
+        strokes_json: z.string().max(4000000).default('[]'),
+        canvas_height: z.number().int().min(320).max(12000).default(420),
+      })
+    )
+    .optional()
+    .default([]),
+  topic_progress: z
+    .array(
+      z.object({
+        topic_id: z.number().int().positive(),
+        status: z.enum(['not_started', 'studying', 'needs_review', 'completed']),
+      })
+    )
+    .optional()
+    .default([]),
+  bookmarks: z
+    .array(
+      z.object({
+        item_type: z.enum(['topic', 'flashcard', 'oral']),
+        item_id: z.number().int().positive(),
+      })
+    )
+    .optional()
+    .default([]),
+  mistakes: z
+    .array(
+      z.object({
+        item_type: z.enum(['flashcard', 'oral']),
+        item_id: z.number().int().positive(),
+        wrong_count: z.number().int().min(1).default(1),
+        reason_note: z.string().max(500).default(''),
+        resolved: z.union([z.boolean(), z.number()]).optional().default(0),
+      })
+    )
+    .optional()
+    .default([]),
+  flashcard_reviews: z
+    .array(
+      z.object({
+        flashcard_id: z.number().int().positive(),
+        ease_factor: z.number().min(1.1).max(4).default(2.5),
+        interval_days: z.number().int().min(0).default(0),
+        repetitions: z.number().int().min(0).default(0),
+        due_at: z.string().max(40).default(''),
+      })
+    )
+    .optional()
+    .default([]),
+  oral_reviews: z
+    .array(
+      z.object({
+        oral_question_id: z.number().int().positive(),
+        ease_factor: z.number().min(1.1).max(4).default(2.5),
+        interval_days: z.number().int().min(0).default(0),
+        repetitions: z.number().int().min(0).default(0),
+        due_at: z.string().max(40).default(''),
+      })
+    )
+    .optional()
+    .default([]),
 });
 
 export function createNotesRouter({ db }: ModuleContext): Router {
@@ -521,6 +612,485 @@ export function createNotesRouter({ db }: ModuleContext): Router {
       item_id
     );
     return res.json({ bookmarked: true });
+  });
+
+  // ============================================================================
+  // Özellik 5: Hata Defteri (Mistake Notebook)
+  // ============================================================================
+  router.get('/mistakes', requireAuth, (req, res) => {
+    const includeResolved = req.query.includeResolved === '1';
+    const userId = req.user!.id;
+
+    const flashMistakes = db
+      .prepare(
+        `
+        SELECT
+          m.id, m.item_type, m.item_id, m.wrong_count, m.reason_note, m.resolved, m.last_wrong_at,
+          f.front AS prompt, f.back AS answer, f.explanation, f.topic_id,
+          t.title AS topic_title, c.name AS course_name, d.name AS deck_name
+        FROM user_mistakes m
+        JOIN flashcards f ON f.id = m.item_id
+        JOIN decks d ON d.id = f.deck_id
+        LEFT JOIN topics t ON t.id = f.topic_id
+        LEFT JOIN courses c ON c.id = t.course_id
+        WHERE m.user_id = ? AND m.item_type = 'flashcard' ${includeResolved ? '' : 'AND m.resolved = 0'}
+      `
+      )
+      .all(userId) as Array<Record<string, unknown>>;
+
+    const oralMistakes = db
+      .prepare(
+        `
+        SELECT
+          m.id, m.item_type, m.item_id, m.wrong_count, m.reason_note, m.resolved, m.last_wrong_at,
+          oq.prompt AS prompt, oq.model_answer AS answer, oq.follow_up AS explanation, oq.topic_id,
+          t.title AS topic_title, c.name AS course_name, NULL AS deck_name
+        FROM user_mistakes m
+        JOIN oral_questions oq ON oq.id = m.item_id
+        LEFT JOIN topics t ON t.id = oq.topic_id
+        LEFT JOIN courses c ON c.id = oq.course_id
+        WHERE m.user_id = ? AND m.item_type = 'oral' ${includeResolved ? '' : 'AND m.resolved = 0'}
+      `
+      )
+      .all(userId) as Array<Record<string, unknown>>;
+
+    const mistakes = [...flashMistakes, ...oralMistakes].sort((a, b) =>
+      String(b.last_wrong_at || '').localeCompare(String(a.last_wrong_at || ''))
+    );
+
+    const cntRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM user_mistakes WHERE user_id = ? AND resolved = 0')
+      .get(userId) as { cnt: number };
+
+    res.json({ mistakes, unresolved_count: cntRow.cnt });
+  });
+
+  router.post('/mistakes', requireAuth, (req, res) => {
+    const parsed = mistakeCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz hata defteri kaydı.' });
+    }
+    const { item_type, item_id, reason_note } = parsed.data;
+    db.prepare(
+      `
+      INSERT INTO user_mistakes (user_id, item_type, item_id, wrong_count, reason_note, resolved, last_wrong_at)
+      VALUES (?, ?, ?, 1, ?, 0, datetime('now'))
+      ON CONFLICT(user_id, item_type, item_id) DO UPDATE SET
+        wrong_count = wrong_count + 1,
+        resolved = 0,
+        reason_note = CASE WHEN excluded.reason_note != '' THEN excluded.reason_note ELSE user_mistakes.reason_note END,
+        last_wrong_at = datetime('now')
+    `
+    ).run(req.user!.id, item_type, item_id, reason_note ?? '');
+
+    const row = db
+      .prepare('SELECT * FROM user_mistakes WHERE user_id = ? AND item_type = ? AND item_id = ?')
+      .get(req.user!.id, item_type, item_id);
+    res.status(201).json({ mistake: row });
+  });
+
+  router.patch('/mistakes/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    const parsed = mistakePatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz güncelleme.' });
+    }
+    const existing = db
+      .prepare('SELECT * FROM user_mistakes WHERE id = ? AND user_id = ?')
+      .get(id, req.user!.id) as { reason_note: string; resolved: number } | undefined;
+    if (!existing) {
+      return res.status(404).json({ error: 'Hata kaydı bulunamadı.' });
+    }
+    const nextNote =
+      parsed.data.reason_note !== undefined ? parsed.data.reason_note : existing.reason_note;
+    const nextResolved =
+      parsed.data.resolved !== undefined ? (parsed.data.resolved ? 1 : 0) : existing.resolved;
+    db.prepare('UPDATE user_mistakes SET reason_note = ?, resolved = ? WHERE id = ? AND user_id = ?').run(
+      nextNote,
+      nextResolved,
+      id,
+      req.user!.id
+    );
+    const updated = db.prepare('SELECT * FROM user_mistakes WHERE id = ?').get(id);
+    res.json({ mistake: updated });
+  });
+
+  router.delete('/mistakes/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    const info = db
+      .prepare('DELETE FROM user_mistakes WHERE id = ? AND user_id = ?')
+      .run(id, req.user!.id);
+    if (info.changes === 0) {
+      return res.status(404).json({ error: 'Kayıt bulunamadı.' });
+    }
+    res.json({ ok: true });
+  });
+
+  // ============================================================================
+  // Özellik 6: Özel Çalışma Listeleri (Custom Study Playlists)
+  // ============================================================================
+  const hydratePlaylistItems = (playlistId: number) => {
+    const topicItems = db
+      .prepare(
+        `
+        SELECT
+          i.id AS row_id, i.item_type, i.item_id, i.sort_order, i.added_at,
+          t.title AS title, c.name AS course_name, t.id AS topic_id, t.title AS topic_title,
+          NULL AS answer, NULL AS explanation
+        FROM study_playlist_items i
+        JOIN topics t ON t.id = i.item_id
+        JOIN courses c ON c.id = t.course_id
+        WHERE i.playlist_id = ? AND i.item_type = 'topic'
+      `
+      )
+      .all(playlistId) as Array<Record<string, unknown>>;
+
+    const flashItems = db
+      .prepare(
+        `
+        SELECT
+          i.id AS row_id, i.item_type, i.item_id, i.sort_order, i.added_at,
+          f.front AS title, d.name AS course_name, f.topic_id AS topic_id, t.title AS topic_title,
+          f.back AS answer, f.explanation AS explanation
+        FROM study_playlist_items i
+        JOIN flashcards f ON f.id = i.item_id
+        JOIN decks d ON d.id = f.deck_id
+        LEFT JOIN topics t ON t.id = f.topic_id
+        WHERE i.playlist_id = ? AND i.item_type = 'flashcard'
+      `
+      )
+      .all(playlistId) as Array<Record<string, unknown>>;
+
+    const oralItems = db
+      .prepare(
+        `
+        SELECT
+          i.id AS row_id, i.item_type, i.item_id, i.sort_order, i.added_at,
+          oq.prompt AS title, c.name AS course_name, oq.topic_id AS topic_id, t.title AS topic_title,
+          oq.model_answer AS answer, oq.follow_up AS explanation
+        FROM study_playlist_items i
+        JOIN oral_questions oq ON oq.id = i.item_id
+        LEFT JOIN courses c ON c.id = oq.course_id
+        LEFT JOIN topics t ON t.id = oq.topic_id
+        WHERE i.playlist_id = ? AND i.item_type = 'oral'
+      `
+      )
+      .all(playlistId) as Array<Record<string, unknown>>;
+
+    return [...topicItems, ...flashItems, ...oralItems].sort(
+      (a, b) => Number(a.sort_order) - Number(b.sort_order) || Number(a.row_id) - Number(b.row_id)
+    );
+  };
+
+  router.get('/playlists', requireAuth, (req, res) => {
+    const playlists = db
+      .prepare(
+        `
+        SELECT
+          p.id, p.title, p.description, p.is_shared, p.share_code, p.created_at, p.updated_at,
+          (SELECT COUNT(*) FROM study_playlist_items i WHERE i.playlist_id = p.id) AS item_count
+        FROM study_playlists p
+        WHERE p.user_id = ?
+        ORDER BY p.updated_at DESC, p.id DESC
+      `
+      )
+      .all(req.user!.id);
+    res.json({ playlists });
+  });
+
+  router.post('/playlists', requireAuth, (req, res) => {
+    const parsed = playlistCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz liste.' });
+    }
+    const shareCode = crypto.randomBytes(4).toString('hex');
+    const info = db
+      .prepare(
+        `
+        INSERT INTO study_playlists (user_id, title, description, is_shared, share_code)
+        VALUES (?, ?, ?, ?, ?)
+      `
+      )
+      .run(
+        req.user!.id,
+        parsed.data.title,
+        parsed.data.description,
+        parsed.data.is_shared ? 1 : 0,
+        shareCode
+      );
+    const created = db
+      .prepare('SELECT *, 0 AS item_count FROM study_playlists WHERE id = ?')
+      .get(info.lastInsertRowid);
+    res.status(201).json({ playlist: created });
+  });
+
+  // Paylaşım koduyla liste getir (/:id öncesinde tanımlanmalı)
+  router.get('/playlists/shared/:code', (req, res) => {
+    const code = String(req.params.code || '').trim().toLowerCase();
+    const playlist = db
+      .prepare(
+        `
+        SELECT p.id, p.title, p.description, p.share_code, p.created_at, u.username AS author_username
+        FROM study_playlists p
+        JOIN users u ON u.id = p.user_id
+        WHERE LOWER(p.share_code) = ? AND p.is_shared = 1
+      `
+      )
+      .get(code) as { id: number } | undefined;
+    if (!playlist) {
+      return res.status(404).json({ error: 'Paylaşımlı çalışma listesi bulunamadı.' });
+    }
+    res.json({ playlist, items: hydratePlaylistItems(playlist.id) });
+  });
+
+  router.get('/playlists/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    const playlist = db
+      .prepare('SELECT * FROM study_playlists WHERE id = ? AND user_id = ?')
+      .get(id, req.user!.id) as { id: number } | undefined;
+    if (!playlist) {
+      return res.status(404).json({ error: 'Liste bulunamadı.' });
+    }
+    res.json({ playlist, items: hydratePlaylistItems(playlist.id) });
+  });
+
+  router.post('/playlists/:id/items', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    const playlist = db
+      .prepare('SELECT id FROM study_playlists WHERE id = ? AND user_id = ?')
+      .get(id, req.user!.id);
+    if (!playlist) {
+      return res.status(404).json({ error: 'Liste bulunamadı.' });
+    }
+    const parsed = playlistItemSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz liste öğesi.' });
+    }
+    db.prepare(
+      `
+      INSERT OR IGNORE INTO study_playlist_items (playlist_id, item_type, item_id)
+      VALUES (?, ?, ?)
+    `
+    ).run(id, parsed.data.item_type, parsed.data.item_id);
+    db.prepare("UPDATE study_playlists SET updated_at = datetime('now') WHERE id = ?").run(id);
+    res.status(201).json({ ok: true, items: hydratePlaylistItems(id) });
+  });
+
+  router.delete('/playlists/:id/items/:itemRowId', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    const itemRowId = Number(req.params.itemRowId);
+    const playlist = db
+      .prepare('SELECT id FROM study_playlists WHERE id = ? AND user_id = ?')
+      .get(id, req.user!.id);
+    if (!playlist) {
+      return res.status(404).json({ error: 'Liste bulunamadı.' });
+    }
+    db.prepare('DELETE FROM study_playlist_items WHERE id = ? AND playlist_id = ?').run(itemRowId, id);
+    db.prepare("UPDATE study_playlists SET updated_at = datetime('now') WHERE id = ?").run(id);
+    res.json({ ok: true });
+  });
+
+  router.delete('/playlists/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    const info = db
+      .prepare('DELETE FROM study_playlists WHERE id = ? AND user_id = ?')
+      .run(id, req.user!.id);
+    if (info.changes === 0) {
+      return res.status(404).json({ error: 'Liste bulunamadı.' });
+    }
+    res.json({ ok: true });
+  });
+
+  // ============================================================================
+  // Özellik 9: Tam Kişisel Yedek Dışa/İçe Aktarma (JSON / Markdown için)
+  // ============================================================================
+  router.get('/export', requireAuth, (req, res) => {
+    const userId = req.user!.id;
+    const personal_notes = db
+      .prepare(
+        `
+        SELECT n.topic_id, t.title AS topic_title, n.text_note, n.strokes_json, n.canvas_height, n.updated_at
+        FROM user_topic_notes n
+        JOIN topics t ON t.id = n.topic_id
+        WHERE n.user_id = ?
+      `
+      )
+      .all(userId);
+    const topic_progress = db
+      .prepare('SELECT topic_id, status, updated_at FROM topic_progress WHERE user_id = ?')
+      .all(userId);
+    const bookmarks = db
+      .prepare('SELECT item_type, item_id, created_at FROM user_bookmarks WHERE user_id = ?')
+      .all(userId);
+    const mistakes = db
+      .prepare(
+        'SELECT item_type, item_id, wrong_count, reason_note, resolved, last_wrong_at FROM user_mistakes WHERE user_id = ?'
+      )
+      .all(userId);
+    const flashcard_reviews = db
+      .prepare(
+        'SELECT flashcard_id, ease_factor, interval_days, repetitions, due_at FROM flashcard_reviews WHERE user_id = ?'
+      )
+      .all(userId);
+    const oral_reviews = db
+      .prepare(
+        'SELECT oral_question_id, ease_factor, interval_days, repetitions, due_at FROM oral_reviews WHERE user_id = ?'
+      )
+      .all(userId);
+    const study_activity_daily = db
+      .prepare(
+        'SELECT activity_date, cards_reviewed, oral_reviewed, study_minutes FROM study_activity_daily WHERE user_id = ?'
+      )
+      .all(userId);
+
+    res.json({
+      version: 1,
+      exported_at: new Date().toISOString(),
+      username: req.user!.username,
+      personal_notes,
+      topic_progress,
+      bookmarks,
+      mistakes,
+      flashcard_reviews,
+      oral_reviews,
+      study_activity_daily,
+    });
+  });
+
+  router.post('/import', requireAuth, (req, res) => {
+    const parsed = backupImportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz yedek dosyası biçimi.' });
+    }
+    const userId = req.user!.id;
+    const data = parsed.data;
+    const restored = {
+      personal_notes: 0,
+      topic_progress: 0,
+      bookmarks: 0,
+      mistakes: 0,
+      flashcard_reviews: 0,
+      oral_reviews: 0,
+    };
+
+    const topicExists = db.prepare('SELECT 1 FROM topics WHERE id = ?');
+    const cardExists = db.prepare('SELECT 1 FROM flashcards WHERE id = ?');
+    const oralExists = db.prepare('SELECT 1 FROM oral_questions WHERE id = ?');
+
+    const tx = db.transaction(() => {
+      const upsertNote = db.prepare(
+        `
+        INSERT INTO user_topic_notes (user_id, topic_id, text_note, strokes_json, canvas_height, updated_at)
+        VALUES (?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(user_id, topic_id) DO UPDATE SET
+          text_note = excluded.text_note,
+          strokes_json = excluded.strokes_json,
+          canvas_height = excluded.canvas_height,
+          updated_at = datetime('now')
+      `
+      );
+      for (const n of data.personal_notes) {
+        if (!topicExists.get(n.topic_id)) continue;
+        upsertNote.run(userId, n.topic_id, n.text_note, n.strokes_json, n.canvas_height);
+        restored.personal_notes += 1;
+      }
+
+      const upsertProg = db.prepare(
+        `
+        INSERT INTO topic_progress (user_id, topic_id, status, updated_at)
+        VALUES (?, ?, ?, datetime('now'))
+        ON CONFLICT(user_id, topic_id) DO UPDATE SET
+          status = excluded.status,
+          updated_at = datetime('now')
+      `
+      );
+      for (const p of data.topic_progress) {
+        if (!topicExists.get(p.topic_id)) continue;
+        upsertProg.run(userId, p.topic_id, p.status);
+        restored.topic_progress += 1;
+      }
+
+      const insertBm = db.prepare(
+        'INSERT OR IGNORE INTO user_bookmarks (user_id, item_type, item_id) VALUES (?, ?, ?)'
+      );
+      for (const b of data.bookmarks) {
+        insertBm.run(userId, b.item_type, b.item_id);
+        restored.bookmarks += 1;
+      }
+
+      const upsertMistake = db.prepare(
+        `
+        INSERT INTO user_mistakes (user_id, item_type, item_id, wrong_count, reason_note, resolved, last_wrong_at)
+        VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(user_id, item_type, item_id) DO UPDATE SET
+          wrong_count = MAX(user_mistakes.wrong_count, excluded.wrong_count),
+          reason_note = CASE WHEN excluded.reason_note != '' THEN excluded.reason_note ELSE user_mistakes.reason_note END,
+          resolved = excluded.resolved
+      `
+      );
+      for (const m of data.mistakes) {
+        upsertMistake.run(
+          userId,
+          m.item_type,
+          m.item_id,
+          m.wrong_count,
+          m.reason_note,
+          m.resolved ? 1 : 0
+        );
+        restored.mistakes += 1;
+      }
+
+      const upsertFlash = db.prepare(
+        `
+        INSERT INTO flashcard_reviews (user_id, flashcard_id, ease_factor, interval_days, repetitions, due_at, last_reviewed_at)
+        VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(user_id, flashcard_id) DO UPDATE SET
+          ease_factor = excluded.ease_factor,
+          interval_days = excluded.interval_days,
+          repetitions = excluded.repetitions,
+          due_at = excluded.due_at
+      `
+      );
+      for (const r of data.flashcard_reviews) {
+        if (!cardExists.get(r.flashcard_id)) continue;
+        upsertFlash.run(
+          userId,
+          r.flashcard_id,
+          r.ease_factor,
+          r.interval_days,
+          r.repetitions,
+          r.due_at || new Date().toISOString()
+        );
+        restored.flashcard_reviews += 1;
+      }
+
+      const upsertOral = db.prepare(
+        `
+        INSERT INTO oral_reviews (user_id, oral_question_id, ease_factor, interval_days, repetitions, due_at, last_reviewed_at)
+        VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(user_id, oral_question_id) DO UPDATE SET
+          ease_factor = excluded.ease_factor,
+          interval_days = excluded.interval_days,
+          repetitions = excluded.repetitions,
+          due_at = excluded.due_at
+      `
+      );
+      for (const r of data.oral_reviews) {
+        if (!oralExists.get(r.oral_question_id)) continue;
+        upsertOral.run(
+          userId,
+          r.oral_question_id,
+          r.ease_factor,
+          r.interval_days,
+          r.repetitions,
+          r.due_at || new Date().toISOString()
+        );
+        restored.oral_reviews += 1;
+      }
+    });
+
+    tx();
+    res.json({ ok: true, restored });
   });
 
   return router;

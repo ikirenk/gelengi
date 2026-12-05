@@ -250,3 +250,99 @@ export function getOfflineTopic(topicId: number): TopicDetail | null {
   }
   return null;
 }
+
+export interface AnonMistakeEntry {
+  key: string;
+  item_type: 'flashcard' | 'oral';
+  item_id: number;
+  wrong_count: number;
+  reason_note: string;
+  resolved: number;
+  last_wrong_at: string;
+  prompt: string;
+  answer: string;
+  explanation?: string;
+  topic_id?: number | null;
+  topic_title?: string | null;
+}
+
+const ANON_MISTAKES_KEY = 'gelengi_anon_mistakes';
+
+export function getAnonMistakes(): AnonMistakeEntry[] {
+  try {
+    const raw = localStorage.getItem(ANON_MISTAKES_KEY);
+    const list = raw ? (JSON.parse(raw) as AnonMistakeEntry[]) : [];
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordAnonMistake(
+  item_type: 'flashcard' | 'oral',
+  item_id: number,
+  preview?: {
+    prompt: string;
+    answer: string;
+    explanation?: string;
+    topic_id?: number | null;
+    topic_title?: string | null;
+  }
+): void {
+  try {
+    const key = `${item_type}:${item_id}`;
+    const list = getAnonMistakes();
+    const idx = list.findIndex((m) => m.key === key);
+    const now = new Date().toISOString();
+    if (idx >= 0) {
+      list[idx] = {
+        ...list[idx],
+        wrong_count: list[idx].wrong_count + 1,
+        resolved: 0,
+        last_wrong_at: now,
+        ...(preview || {}),
+      };
+    } else {
+      list.unshift({
+        key,
+        item_type,
+        item_id,
+        wrong_count: 1,
+        reason_note: '',
+        resolved: 0,
+        last_wrong_at: now,
+        prompt: preview?.prompt || `#${item_id}`,
+        answer: preview?.answer || '',
+        explanation: preview?.explanation,
+        topic_id: preview?.topic_id,
+        topic_title: preview?.topic_title,
+      });
+    }
+    localStorage.setItem(ANON_MISTAKES_KEY, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
+export function updateAnonMistake(
+  key: string,
+  patch: { reason_note?: string; resolved?: boolean }
+): AnonMistakeEntry[] {
+  const list = getAnonMistakes().map((m) =>
+    m.key === key
+      ? {
+          ...m,
+          reason_note: patch.reason_note !== undefined ? patch.reason_note : m.reason_note,
+          resolved: patch.resolved !== undefined ? (patch.resolved ? 1 : 0) : m.resolved,
+        }
+      : m
+  );
+  localStorage.setItem(ANON_MISTAKES_KEY, JSON.stringify(list));
+  return list;
+}
+
+export function removeAnonMistake(key: string): AnonMistakeEntry[] {
+  const list = getAnonMistakes().filter((m) => m.key !== key);
+  localStorage.setItem(ANON_MISTAKES_KEY, JSON.stringify(list));
+  return list;
+}

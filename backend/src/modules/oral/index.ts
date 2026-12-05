@@ -408,6 +408,19 @@ export function createOralRouter({ db }: ModuleContext): Router {
           oral_reviewed = oral_reviewed + 1
       `
       ).run(req.user.id);
+
+      if (parsed.data.quality === 1) {
+        db.prepare(
+          `
+          INSERT INTO user_mistakes (user_id, item_type, item_id, wrong_count, resolved, last_wrong_at)
+          VALUES (?, 'oral', ?, 1, 0, datetime('now'))
+          ON CONFLICT(user_id, item_type, item_id) DO UPDATE SET
+            wrong_count = wrong_count + 1,
+            resolved = 0,
+            last_wrong_at = datetime('now')
+        `
+        ).run(req.user.id, questionId);
+      }
     }
 
     res.json({ oral_question_id: questionId, review: next });

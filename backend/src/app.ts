@@ -35,7 +35,7 @@ export function createApp(config: AppConfig, customDb?: Database.Database): AppI
       credentials: true,
     })
   );
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '8mb' }));
   app.use(cookieParser());
   app.use(createAuthMiddleware(db, config));
 

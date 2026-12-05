@@ -2,12 +2,16 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
+  Columns2,
   Edit3,
   Eye,
+  EyeOff,
   FileAudio,
   Flame,
+  ListPlus,
   MessageSquarePlus,
   Pin,
+  RotateCcw,
   Share2,
   Sparkles,
   Star,
@@ -19,13 +23,17 @@ import {
 import { apiFetch } from '../api';
 import { CardOriginBadge } from '../components/CardOriginBadge';
 import { ContentDisclaimerBox } from '../components/LegalNoticeModal';
-import { MarkdownBlock } from '../components/MarkdownBlock';
+import { ClozeProvider, MarkdownBlock } from '../components/MarkdownBlock';
 import { PersonalScratchpad } from '../components/PersonalScratchpad';
 import {
   canUserModerateTerm,
   getAnonBookmarks,
   getAnonTopicProgress,
   getOfflineTopic,
+  recordAnonActivity,
+  recordAnonMistake,
+  setAnonOralSm2State,
+  setAnonSm2State,
   setAnonTopicProgress,
   toggleAnonBookmark,
 } from '../storage';
@@ -33,7 +41,9 @@ import type {
   AudioRecording,
   ExtraNote,
   Flashcard,
+  OralQuestion,
   SharedTopicNote,
+  StudyPlaylist,
   TopicDetail,
   TopicStatus,
   User,
@@ -66,6 +76,26 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
   const [readStatus, setReadStatus] = useState<TopicStatus>('not_started');
   const [isStarred, setIsStarred] = useState(false);
   const [fromOffline, setFromOffline] = useState(false);
+
+  // Özellik 10: Tüm notlar için Aktif Hatırlama (Cloze Maskeleme)
+  const [clozeMode, setClozeMode] = useState(false);
+  const [clozeRevealSignal, setClozeRevealSignal] = useState(0);
+  const [clozeHideSignal, setClozeHideSignal] = useState(0);
+
+  // Özellik 8: Çift Ekran / Bölünmüş Çalışma (Not + Kart/Sözlü yan yana)
+  const [splitMode, setSplitMode] = useState(false);
+  const [splitSideTab, setSplitSideTab] = useState<'kartlar' | 'sozlu'>('kartlar');
+  const [oralQuestions, setOralQuestions] = useState<OralQuestion[]>([]);
+  const [splitCardIdx, setSplitCardIdx] = useState(0);
+  const [splitCardRevealed, setSplitCardRevealed] = useState(false);
+  const [splitOralIdx, setSplitOralIdx] = useState(0);
+  const [splitOralRevealed, setSplitOralRevealed] = useState(false);
+  const [splitReviewMsg, setSplitReviewMsg] = useState('');
+
+  // Özellik 6: Hızlı Çalışma Listesine Ekleme
+  const [playlistOpen, setPlaylistOpen] = useState(false);
+  const [playlists, setPlaylists] = useState<StudyPlaylist[]>([]);
+  const [playlistMsg, setPlaylistMsg] = useState('');
 
   // Ek bilgi formu
   const [noteCategory, setNoteCategory] = useState<ExtraNote['category']>('hoca_ipucu');
@@ -109,6 +139,15 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
       setExtraNotes(eRes.notes);
       setSharedNotes(sRes.notes);
       setRecordings(aRes.recordings);
+      if (tRes.topic.term_kind === 'staj') {
+        apiFetch<{ questions: OralQuestion[] }>(
+          `/api/oral/study?topic_id=${topicId}&includeAll=true`
+        )
+          .then((oRes) => setOralQuestions(oRes.questions || []))
+          .catch(() => setOralQuestions([]));
+      } else {
+        setOralQuestions([]);
+      }
       if (user) {
         setReadStatus(tRes.topic.progress_status);
       } else {
@@ -149,6 +188,101 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
       return;
     }
     setIsStarred(toggleAnonBookmark('topic', topicId));
+  };
+
+  const openPlaylistPicker = async () => {
+    if (!user) return;
+    setPlaylistMsg('');
+    const next = !playlistOpen;
+    setPlaylistOpen(next);
+    if (next) {
+      try {
+        const res = await apiFetch<{ playlists: StudyPlaylist[] }>('/api/notes/playlists');
+        setPlaylists(res.playlists);
+      } catch {
+        setPlaylists([]);
+      }
+    }
+  };
+
+  const addTopicToPlaylist = async (playlistId: number) => {
+    try {
+      await apiFetch(`/api/notes/playlists/${playlistId}/items`, {
+        method: 'POST',
+        body: JSON.stringify({ item_type: 'topic', item_id: topicId }),
+      });
+      setPlaylistMsg('Listeye eklendi ✓');
+      setTimeout(() => {
+        setPlaylistOpen(false);
+        setPlaylistMsg('');
+      }, 900);
+    } catch (err) {
+      setPlaylistMsg(err instanceof Error ? err.message : 'Eklenemedi.');
+    }
+  };
+
+  const rateSplitFlashcard = async (card: Flashcard, quality: 1 | 2 | 3 | 4) => {
+    setSplitReviewMsg('');
+    try {
+      const res = await apiFetch<{
+        review: { ease_factor: number; interval_days: number; repetitions: number; due_at: string };
+      }>(`/api/flashcards/cards/${card.id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ quality }),
+      });
+      if (!user) {
+        setAnonSm2State(card.id, res.review);
+        recordAnonActivity('card', 1);
+        if (quality === 1) {
+          recordAnonMistake('flashcard', card.id, {
+            prompt: card.front,
+            answer: card.back,
+            explanation: card.explanation,
+            topic_id: topicId,
+            topic_title: topic?.title,
+          });
+        }
+      }
+      setSplitCardRevealed(false);
+      setSplitCardIdx((i) => (flashcards.length > 0 ? (i + 1) % flashcards.length : 0));
+      setSplitReviewMsg(
+        quality === 1 ? 'Hata defterine & kısa tekrara alındı' : `Sonraki tekrar: ${res.review.interval_days} gün`
+      );
+    } catch {
+      // ignore
+    }
+  };
+
+  const rateSplitOral = async (q: OralQuestion, quality: 1 | 2 | 3 | 4) => {
+    setSplitReviewMsg('');
+    try {
+      const res = await apiFetch<{
+        review: { ease_factor: number; interval_days: number; repetitions: number; due_at: string };
+      }>(`/api/oral/questions/${q.id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ quality }),
+      });
+      if (!user) {
+        setAnonOralSm2State(q.id, res.review);
+        recordAnonActivity('oral', 1);
+        if (quality === 1) {
+          recordAnonMistake('oral', q.id, {
+            prompt: q.prompt,
+            answer: q.model_answer,
+            explanation: q.follow_up,
+            topic_id: topicId,
+            topic_title: topic?.title,
+          });
+        }
+      }
+      setSplitOralRevealed(false);
+      setSplitOralIdx((i) => (oralQuestions.length > 0 ? (i + 1) % oralQuestions.length : 0));
+      setSplitReviewMsg(
+        quality === 1 ? 'Hata defterine & kısa tekrara alındı' : `Sonraki tekrar: ${res.review.interval_days} gün`
+      );
+    } catch {
+      // ignore
+    }
   };
 
   if (!topic) {
@@ -322,6 +456,64 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
             <Star className="h-4 w-4 text-amber-500" fill={isStarred ? 'currentColor' : 'none'} />
             {isStarred ? 'Favoride' : 'Favorile'}
           </button>
+          {user && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={openPlaylistPicker}
+                title="Özel çalışma listene ekle"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:border-clinic-teal dark:border-stone-700 dark:bg-clinic-darkSurface dark:text-stone-200"
+              >
+                <ListPlus className="h-4 w-4 text-clinic-teal" />
+                Listeye Ekle
+              </button>
+              {playlistOpen && (
+                <div className="absolute right-0 z-30 mt-1.5 w-60 rounded-xl border border-stone-200 bg-white p-2.5 text-xs shadow-xl dark:border-stone-700 dark:bg-stone-900">
+                  <div className="mb-1.5 flex items-center justify-between font-bold text-stone-700 dark:text-stone-200">
+                    <span>Listeye Ekle</span>
+                    <button type="button" onClick={() => setPlaylistOpen(false)}>
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {playlists.length === 0 ? (
+                    <p className="py-1 text-[11px] text-stone-500">
+                      Henüz liste yok. Ana sayfadaki Çalışma Listeleri bölümünden oluşturabilirsin.
+                    </p>
+                  ) : (
+                    <div className="max-h-44 space-y-1 overflow-y-auto">
+                      {playlists.map((pl) => (
+                        <button
+                          key={pl.id}
+                          type="button"
+                          onClick={() => addTopicToPlaylist(pl.id)}
+                          className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-stone-800"
+                        >
+                          <span className="truncate font-semibold">{pl.title}</span>
+                          <span className="text-[10px] text-stone-400">{pl.item_count ?? 0}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {playlistMsg && (
+                    <p className="mt-1.5 text-[11px] font-semibold text-clinic-teal">{playlistMsg}</p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setSplitMode((v) => !v)}
+            title="Sol tarafta notu, sağ tarafta çıkmış kart ve sözlü sorularını yan yana aç"
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+              splitMode
+                ? 'border-clinic-teal bg-emerald-50 text-clinic-teal dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                : 'border-stone-300 bg-white text-stone-700 hover:border-clinic-teal dark:border-stone-700 dark:bg-clinic-darkSurface dark:text-stone-200'
+            }`}
+          >
+            <Columns2 className="h-4 w-4" />
+            Bölünmüş Ekran
+          </button>
           <button
             type="button"
             onClick={toggleRead}
@@ -346,85 +538,131 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
         </div>
       </div>
 
-      <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span
-            className="rounded-md px-2 py-0.5 font-semibold text-white"
-            style={{ backgroundColor: topic.course_color }}
-          >
-            {topic.course_name}
-          </span>
-          <span className="text-stone-500">{topic.term_name}</span>
-          {topic.is_high_yield === 1 && (
-            <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-              <Flame className="h-3 w-3" /> High-Yield
-            </span>
-          )}
-        </div>
-        <h1 className="mt-2 text-xl font-bold">{topic.title}</h1>
-
-        <div className="mt-4 flex flex-wrap gap-1.5 border-b border-stone-200 pb-3 dark:border-stone-800">
-          {tabs.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-                tab === t.id
-                  ? 'bg-clinic-teal text-white'
-                  : 'bg-stone-100 text-stone-700 hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="pt-4">
-          {tab === 'ozet' && (
-            <PersonalScratchpad
-              topicId={topic.id}
-              tabKey="ozet"
-              topicTitle={topic.title}
-              user={user}
-              onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
-            >
-              <MarkdownBlock content={topic.summary} />
-            </PersonalScratchpad>
-          )}
-
-          {tab === 'super' && (
-            <PersonalScratchpad
-              topicId={topic.id}
-              tabKey="super"
-              topicTitle={topic.title}
-              user={user}
-              onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
-            >
-              <div className="space-y-4">
-                <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
-                  <MarkdownBlock content={topic.super_summary} />
-                </div>
-                {topic.high_yield_traps && (
-                  <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30">
-                    <h3 className="mb-1 text-xs font-bold uppercase tracking-wide text-rose-800 dark:text-rose-300">
-                      Sınav Tuzakları
-                    </h3>
-                    <MarkdownBlock content={topic.high_yield_traps} />
-                  </div>
+      <ClozeProvider active={clozeMode} revealSignal={clozeRevealSignal} hideSignal={clozeHideSignal}>
+        <div
+          className={
+            splitMode ? 'grid grid-cols-1 items-start gap-4 lg:grid-cols-2' : 'space-y-4'
+          }
+        >
+          <div className="min-w-0 rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span
+                  className="rounded-md px-2 py-0.5 font-semibold text-white"
+                  style={{ backgroundColor: topic.course_color }}
+                >
+                  {topic.course_name}
+                </span>
+                <span className="text-stone-500">{topic.term_name}</span>
+                {topic.is_high_yield === 1 && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                    <Flame className="h-3 w-3" /> High-Yield
+                  </span>
                 )}
               </div>
-            </PersonalScratchpad>
-          )}
 
-          {tab === 'sozlu' && isStaj && (
-            <PersonalScratchpad
-              topicId={topic.id}
-              tabKey="sozlu"
-              topicTitle={topic.title}
-              user={user}
-              onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
-            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setClozeMode((v) => !v)}
+                  title="Tüm notlardaki kalın / anahtar kavramları gizle, dokunarak kendini test et"
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    clozeMode
+                      ? 'border-amber-400 bg-amber-100 text-amber-950 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200'
+                      : 'border-stone-200 text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-800'
+                  }`}
+                >
+                  <EyeOff className="h-3.5 w-3.5" />
+                  {clozeMode ? 'Aktif Hatırlama Açık' : 'Aktif Hatırlama (Gizle)'}
+                </button>
+                {clozeMode && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setClozeRevealSignal((s) => s + 1)}
+                      className="rounded-lg border border-stone-200 px-2 py-1 text-[11px] font-semibold text-clinic-teal hover:bg-stone-50 dark:border-stone-700"
+                    >
+                      Hepsini Aç
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setClozeHideSignal((s) => s + 1)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-50 dark:border-stone-700 dark:text-stone-300"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Gizle
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+            <h1 className="mt-2 text-xl font-bold">{topic.title}</h1>
+
+            <div className="mt-4 flex flex-wrap gap-1.5 border-b border-stone-200 pb-3 dark:border-stone-800">
+              {tabs.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTab(t.id)}
+                  className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                    tab === t.id
+                      ? 'bg-clinic-teal text-white'
+                      : 'bg-stone-100 text-stone-700 hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="pt-4">
+              {tab === 'ozet' && (
+                <PersonalScratchpad
+                  topicId={topic.id}
+                  tabKey="ozet"
+                  topicTitle={topic.title}
+                  user={user}
+                  clozeActive={clozeMode}
+                  onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
+                >
+                  <MarkdownBlock content={topic.summary} />
+                </PersonalScratchpad>
+              )}
+
+              {tab === 'super' && (
+                <PersonalScratchpad
+                  topicId={topic.id}
+                  tabKey="super"
+                  topicTitle={topic.title}
+                  user={user}
+                  clozeActive={clozeMode}
+                  onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
+                >
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                      <MarkdownBlock content={topic.super_summary} />
+                    </div>
+                    {topic.high_yield_traps && (
+                      <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30">
+                        <h3 className="mb-1 text-xs font-bold uppercase tracking-wide text-rose-800 dark:text-rose-300">
+                          Sınav Tuzakları
+                        </h3>
+                        <MarkdownBlock content={topic.high_yield_traps} />
+                      </div>
+                    )}
+                  </div>
+                </PersonalScratchpad>
+              )}
+
+              {tab === 'sozlu' && isStaj && (
+                <PersonalScratchpad
+                  topicId={topic.id}
+                  tabKey="sozlu"
+                  topicTitle={topic.title}
+                  user={user}
+                  clozeActive={clozeMode}
+                  onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
+                >
               <div className="space-y-4">
                 <div className="rounded-xl border border-stone-200 p-4 dark:border-stone-700">
                   <div className="mb-2 flex items-center justify-between">
@@ -593,7 +831,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
                         )}
                       </div>
                     </div>
-                    <p className="text-sm text-stone-800 dark:text-stone-200">{n.content}</p>
+                    <MarkdownBlock content={n.content} />
                   </div>
                 ))}
               </div>
@@ -733,6 +971,259 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
         </div>
       </div>
 
+      {/* Özellik 8: Çift Ekran Sağ Paneli (Flashcard & Sözlü Yan Çalışma) */}
+      {splitMode && (
+        <aside className="sticky top-16 rounded-2xl border border-emerald-200 bg-white p-4 shadow-sm dark:border-emerald-900/60 dark:bg-clinic-darkSurface">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 pb-2.5 dark:border-stone-800">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSplitSideTab('kartlar')}
+                className={`rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                  splitSideTab === 'kartlar'
+                    ? 'bg-clinic-teal text-white'
+                    : 'bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-300'
+                }`}
+              >
+                Çıkmış Kartlar ({flashcards.length})
+              </button>
+              {isStaj && (
+                <button
+                  type="button"
+                  onClick={() => setSplitSideTab('sozlu')}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                    splitSideTab === 'sozlu'
+                      ? 'bg-clinic-teal text-white'
+                      : 'bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-300'
+                  }`}
+                >
+                  Sözlü ({oralQuestions.length})
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setSplitMode(false)}
+              className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-50 dark:border-stone-700 dark:text-stone-300"
+            >
+              <X className="h-3.5 w-3.5" />
+              Kapat
+            </button>
+          </div>
+
+          {splitReviewMsg && (
+            <div className="mb-2.5 rounded-lg bg-emerald-50 px-3 py-1.5 text-[11px] font-semibold text-clinic-teal dark:bg-emerald-950/40 dark:text-emerald-300">
+              {splitReviewMsg}
+            </div>
+          )}
+
+          {splitSideTab === 'kartlar' && (
+            flashcards.length === 0 ? (
+              <p className="py-8 text-center text-xs text-stone-500">
+                Bu konuya bağlı çıkmış flashcard bulunmuyor.
+              </p>
+            ) : (
+              (() => {
+                const c = flashcards[splitCardIdx % flashcards.length];
+                return (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between text-[11px] text-stone-500">
+                      <CardOriginBadge card={c} />
+                      <span>
+                        Kart {(splitCardIdx % flashcards.length) + 1} / {flashcards.length}
+                      </span>
+                    </div>
+                    <div className="rounded-xl border border-stone-200 bg-stone-50/70 p-4 dark:border-stone-700 dark:bg-stone-900/50">
+                      <p className="whitespace-pre-wrap text-sm font-semibold">{c.front}</p>
+                    </div>
+                    {!splitCardRevealed ? (
+                      <button
+                        type="button"
+                        onClick={() => setSplitCardRevealed(true)}
+                        className="w-full rounded-xl bg-clinic-teal py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+                      >
+                        Cevabı Göster
+                      </button>
+                    ) : (
+                      <div className="space-y-3">
+                        <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-sm dark:border-emerald-900 dark:bg-emerald-950/30">
+                          <div className="font-bold text-clinic-teal">{c.back}</div>
+                          {c.explanation && (
+                            <p className="mt-1.5 text-xs text-stone-600 dark:text-stone-300">
+                              {c.explanation}
+                            </p>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-4 gap-1.5 text-xs font-semibold">
+                          <button
+                            type="button"
+                            onClick={() => rateSplitFlashcard(c, 1)}
+                            className="rounded-lg bg-rose-100 py-2 text-rose-800 hover:bg-rose-200 dark:bg-rose-950/60 dark:text-rose-200"
+                          >
+                            1 · Tekrar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => rateSplitFlashcard(c, 2)}
+                            className="rounded-lg bg-amber-100 py-2 text-amber-800 hover:bg-amber-200 dark:bg-amber-950/60 dark:text-amber-200"
+                          >
+                            2 · Zor
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => rateSplitFlashcard(c, 3)}
+                            className="rounded-lg bg-emerald-100 py-2 text-emerald-800 hover:bg-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-200"
+                          >
+                            3 · İyi
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => rateSplitFlashcard(c, 4)}
+                            className="rounded-lg bg-sky-100 py-2 text-sky-800 hover:bg-sky-200 dark:bg-sky-950/60 dark:text-sky-200"
+                          >
+                            4 · Kolay
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    <div className="flex justify-between pt-1 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSplitCardRevealed(false);
+                          setSplitCardIdx((i) => (i - 1 + flashcards.length) % flashcards.length);
+                        }}
+                        className="rounded-lg border border-stone-200 px-2.5 py-1 hover:bg-stone-50 dark:border-stone-700"
+                      >
+                        ← Önceki
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSplitCardRevealed(false);
+                          setSplitCardIdx((i) => (i + 1) % flashcards.length);
+                        }}
+                        className="rounded-lg border border-stone-200 px-2.5 py-1 hover:bg-stone-50 dark:border-stone-700"
+                      >
+                        Sonraki →
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()
+            )
+          )}
+
+          {splitSideTab === 'sozlu' && isStaj && (
+            oralQuestions.length === 0 ? (
+              <p className="py-8 text-center text-xs text-stone-500">
+                Bu konuya bağlı sözlü sorusu bulunmuyor.
+              </p>
+            ) : (
+              (() => {
+                const q = oralQuestions[splitOralIdx % oralQuestions.length];
+                return (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between text-[11px] text-stone-500">
+                      <span className="rounded bg-amber-100 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                        Sözlü · {q.difficulty}
+                      </span>
+                      <span>
+                        Soru {(splitOralIdx % oralQuestions.length) + 1} / {oralQuestions.length}
+                      </span>
+                    </div>
+                    <div className="rounded-xl border border-stone-200 bg-stone-50/70 p-4 dark:border-stone-700 dark:bg-stone-900/50">
+                      <p className="whitespace-pre-wrap text-sm font-semibold">{q.prompt}</p>
+                      {q.follow_up && (
+                        <p className="mt-1.5 text-xs text-stone-500">Ek soru: {q.follow_up}</p>
+                      )}
+                    </div>
+                    {!splitOralRevealed ? (
+                      <button
+                        type="button"
+                        onClick={() => setSplitOralRevealed(true)}
+                        className="w-full rounded-xl bg-clinic-teal py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+                      >
+                        Model Cevabı Göster
+                      </button>
+                    ) : (
+                      <div className="space-y-3">
+                        <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs dark:border-emerald-900 dark:bg-emerald-950/30">
+                          {q.expected_points?.length > 0 && (
+                            <ul className="mb-2 list-disc space-y-0.5 pl-4 font-semibold text-clinic-teal">
+                              {q.expected_points.map((ep, idx) => (
+                                <li key={idx}>{ep}</li>
+                              ))}
+                            </ul>
+                          )}
+                          <p className="whitespace-pre-wrap text-stone-800 dark:text-stone-200">
+                            {q.model_answer}
+                          </p>
+                        </div>
+                        <div className="grid grid-cols-4 gap-1.5 text-xs font-semibold">
+                          <button
+                            type="button"
+                            onClick={() => rateSplitOral(q, 1)}
+                            className="rounded-lg bg-rose-100 py-2 text-rose-800 hover:bg-rose-200 dark:bg-rose-950/60 dark:text-rose-200"
+                          >
+                            1 · Tekrar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => rateSplitOral(q, 2)}
+                            className="rounded-lg bg-amber-100 py-2 text-amber-800 hover:bg-amber-200 dark:bg-amber-950/60 dark:text-amber-200"
+                          >
+                            2 · Zor
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => rateSplitOral(q, 3)}
+                            className="rounded-lg bg-emerald-100 py-2 text-emerald-800 hover:bg-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-200"
+                          >
+                            3 · İyi
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => rateSplitOral(q, 4)}
+                            className="rounded-lg bg-sky-100 py-2 text-sky-800 hover:bg-sky-200 dark:bg-sky-950/60 dark:text-sky-200"
+                          >
+                            4 · Kolay
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    <div className="flex justify-between pt-1 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSplitOralRevealed(false);
+                          setSplitOralIdx((i) => (i - 1 + oralQuestions.length) % oralQuestions.length);
+                        }}
+                        className="rounded-lg border border-stone-200 px-2.5 py-1 hover:bg-stone-50 dark:border-stone-700"
+                      >
+                        ← Önceki
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSplitOralRevealed(false);
+                          setSplitOralIdx((i) => (i + 1) % oralQuestions.length);
+                        }}
+                        className="rounded-lg border border-stone-200 px-2.5 py-1 hover:bg-stone-50 dark:border-stone-700"
+                      >
+                        Sonraki →
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()
+            )
+          )}
+        </aside>
+      )}
+    </div>
+      </ClozeProvider>
+
       {proposalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <form
@@ -852,44 +1343,50 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
               )}
             </div>
 
-            <PersonalScratchpad
-              topicId={topic.id}
-              tabKey={viewerTab}
-              topicTitle={`${topic.title} — @${viewingShared.username}`}
-              user={user}
-              sharedNote={viewingShared}
+            <ClozeProvider
+              active={clozeMode}
+              revealSignal={clozeRevealSignal}
+              hideSignal={clozeHideSignal}
             >
-              {viewerTab === 'ozet' && <MarkdownBlock content={topic.summary} />}
-              {viewerTab === 'super' && (
-                <div className="space-y-4">
-                  <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
-                    <MarkdownBlock content={topic.super_summary} />
-                  </div>
-                  {topic.high_yield_traps && (
-                    <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30">
-                      <h3 className="mb-1 text-xs font-bold uppercase tracking-wide text-rose-800 dark:text-rose-300">
-                        Sınav Tuzakları
-                      </h3>
-                      <MarkdownBlock content={topic.high_yield_traps} />
+              <PersonalScratchpad
+                topicId={topic.id}
+                tabKey={viewerTab}
+                topicTitle={`${topic.title} — @${viewingShared.username}`}
+                user={user}
+                sharedNote={viewingShared}
+              >
+                {viewerTab === 'ozet' && <MarkdownBlock content={topic.summary} />}
+                {viewerTab === 'super' && (
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                      <MarkdownBlock content={topic.super_summary} />
                     </div>
-                  )}
-                </div>
-              )}
-              {viewerTab === 'sozlu' && isStaj && (
-                <div className="space-y-4">
-                  <div className="rounded-xl border border-stone-200 p-4 dark:border-stone-700">
-                    <h3 className="mb-2 text-sm font-bold text-clinic-teal">Sözlü Özeti</h3>
-                    <MarkdownBlock content={topic.oral_summary || 'Henüz sözlü özeti eklenmemiş.'} />
+                    {topic.high_yield_traps && (
+                      <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30">
+                        <h3 className="mb-1 text-xs font-bold uppercase tracking-wide text-rose-800 dark:text-rose-300">
+                          Sınav Tuzakları
+                        </h3>
+                        <MarkdownBlock content={topic.high_yield_traps} />
+                      </div>
+                    )}
                   </div>
-                  <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
-                    <h3 className="mb-2 text-sm font-bold text-amber-800 dark:text-amber-300">
-                      Sözlü Süper Özeti
-                    </h3>
-                    <MarkdownBlock content={topic.oral_super_summary || 'Henüz sözlü süper özeti eklenmemiş.'} />
+                )}
+                {viewerTab === 'sozlu' && isStaj && (
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-stone-200 p-4 dark:border-stone-700">
+                      <h3 className="mb-2 text-sm font-bold text-clinic-teal">Sözlü Özeti</h3>
+                      <MarkdownBlock content={topic.oral_summary || 'Henüz sözlü özeti eklenmemiş.'} />
+                    </div>
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                      <h3 className="mb-2 text-sm font-bold text-amber-800 dark:text-amber-300">
+                        Sözlü Süper Özeti
+                      </h3>
+                      <MarkdownBlock content={topic.oral_super_summary || 'Henüz sözlü süper özeti eklenmemiş.'} />
+                    </div>
                   </div>
-                </div>
-              )}
-            </PersonalScratchpad>
+                )}
+              </PersonalScratchpad>
+            </ClozeProvider>
           </div>
         </div>
       )}

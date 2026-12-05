@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Edit3,
   Eye,
+  EyeOff,
   Flame,
   Mic,
   Plus,
@@ -22,12 +23,13 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { ContentDisclaimerBox } from '../components/LegalNoticeModal';
-import { MarkdownBlock } from '../components/MarkdownBlock';
+import { ClozeProvider, MarkdownBlock } from '../components/MarkdownBlock';
 import {
   getAnonBookmarks,
   getAnonOralSm2Map,
   getAnonTopicProgress,
   recordAnonActivity,
+  recordAnonMistake,
   setAnonOralSm2State,
   toggleAnonBookmark,
 } from '../storage';
@@ -106,6 +108,9 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
   const [topics, setTopics] = useState<TopicListItem[]>([]);
   const [selectedTopicId, setSelectedTopicId] = useState<number | null>(null);
   const [topicDetail, setTopicDetail] = useState<TopicDetail | null>(null);
+  const [summaryClozeMode, setSummaryClozeMode] = useState(false);
+  const [summaryClozeReveal, setSummaryClozeReveal] = useState(0);
+  const [summaryClozeHide, setSummaryClozeHide] = useState(0);
 
   // Sözlü çıkmışı ekleme/düzenleme öneri modalı
   const [modalMode, setModalMode] = useState<'add' | 'edit' | null>(null);
@@ -430,6 +435,15 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
     if (!user) {
       setAnonOralSm2State(q.id, res.review);
       recordAnonActivity('oral', 1);
+      if (quality === 1) {
+        recordAnonMistake('oral', q.id, {
+          prompt: q.prompt,
+          answer: q.model_answer,
+          explanation: q.follow_up,
+          topic_id: q.topic_id,
+          topic_title: q.topic_title,
+        });
+      }
     }
     stopSpeaking();
     loadOralStats().catch(() => undefined);
@@ -1185,17 +1199,55 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
       {/* Sözlü Konu Özetleri Sekmesi */}
       {mode === 'summaries' && (
         <div className="space-y-3">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-stone-400" />
-            <input
-              type="search"
-              value={summarySearch}
-              onChange={(e) => setSummarySearch(e.target.value)}
-              placeholder="Sözlü konu modüllerinde ara..."
-              className="w-full rounded-xl border border-stone-200 bg-white py-2 pl-9 pr-3 text-xs focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-clinic-darkSurface"
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[220px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-stone-400" />
+              <input
+                type="search"
+                value={summarySearch}
+                onChange={(e) => setSummarySearch(e.target.value)}
+                placeholder="Sözlü konu modüllerinde ara..."
+                className="w-full rounded-xl border border-stone-200 bg-white py-2 pl-9 pr-3 text-xs focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-clinic-darkSurface"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setSummaryClozeMode((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                summaryClozeMode
+                  ? 'border-amber-400 bg-amber-100 text-amber-950 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200'
+                  : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:bg-clinic-darkSurface dark:text-stone-200'
+              }`}
+            >
+              <EyeOff className="h-3.5 w-3.5" />
+              {summaryClozeMode ? 'Aktif Hatırlama Açık' : 'Aktif Hatırlama (Gizle)'}
+            </button>
+            {summaryClozeMode && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setSummaryClozeReveal((s) => s + 1)}
+                  className="rounded-xl border border-stone-200 bg-white px-2.5 py-2 text-xs font-semibold text-clinic-teal dark:border-stone-700 dark:bg-clinic-darkSurface"
+                >
+                  Hepsini Aç
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSummaryClozeHide((s) => s + 1)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-stone-200 bg-white px-2.5 py-2 text-xs font-semibold text-stone-700 dark:border-stone-700 dark:bg-clinic-darkSurface dark:text-stone-200"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Gizle
+                </button>
+              </>
+            )}
           </div>
 
+          <ClozeProvider
+            active={summaryClozeMode}
+            revealSignal={summaryClozeReveal}
+            hideSignal={summaryClozeHide}
+          >
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
             <div className="space-y-1.5 rounded-2xl border border-stone-200 bg-white p-3 lg:col-span-1 dark:border-stone-800 dark:bg-clinic-darkSurface">
               <div className="px-2 py-1 text-xs font-bold text-stone-500">
@@ -1283,6 +1335,7 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
               )}
             </div>
           </div>
+          </ClozeProvider>
         </div>
       )}
 
