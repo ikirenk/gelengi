@@ -187,19 +187,30 @@ export const ModerationPage: React.FC<Props> = ({ user, activeTerm }) => {
         </div>
 
         <form onSubmit={assignMember} className="flex flex-wrap items-center gap-2 text-xs">
-          <select
-            required
-            value={assignUsername}
-            onChange={(e) => setAssignUsername(e.target.value)}
-            className="rounded-xl border border-stone-300 bg-white px-3 py-2 dark:border-stone-700 dark:bg-stone-900"
-          >
-            <option value="">Kullanıcı seç...</option>
-            {allUsers.map((u) => (
-              <option key={u.id} value={u.username}>
-                {u.username}
-              </option>
-            ))}
-          </select>
+          {user.isAdmin ? (
+            <select
+              required
+              value={assignUsername}
+              onChange={(e) => setAssignUsername(e.target.value)}
+              className="rounded-xl border border-stone-300 bg-white px-3 py-2 dark:border-stone-700 dark:bg-stone-900"
+            >
+              <option value="">Kullanıcı seç...</option>
+              {allUsers.map((u) => (
+                <option key={u.id} value={u.username}>
+                  {u.username}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              required
+              minLength={3}
+              value={assignUsername}
+              onChange={(e) => setAssignUsername(e.target.value)}
+              placeholder="Atanacak kullanıcı adı..."
+              className="rounded-xl border border-stone-300 bg-white px-3 py-2 dark:border-stone-700 dark:bg-stone-900"
+            />
+          )}
           <select
             value={assignRole}
             onChange={(e) => setAssignRole(e.target.value as 'moderator' | 'qa_checker')}

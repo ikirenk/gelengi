@@ -50,6 +50,7 @@ export const WelcomeModal: React.FC<Props> = ({
   const [selectedTermId, setSelectedTermId] = useState<number | ''>(activeTermId ?? '');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [inviteOnly, setInviteOnly] = useState(false);
 
   const isIos = useMemo(
     () => typeof navigator !== 'undefined' && /iphone|ipad|ipod/i.test(navigator.userAgent),
@@ -67,6 +68,12 @@ export const WelcomeModal: React.FC<Props> = ({
 
   useEffect(() => {
     if (!open) return;
+    apiFetch<{ invite_only: boolean }>('/api/auth/registration-status')
+      .then((d) => {
+        setInviteOnly(Boolean(d.invite_only));
+        if (d.invite_only) setMode('login');
+      })
+      .catch(() => undefined);
     if (activeTermId) {
       setSelectedTermId(activeTermId);
     } else if (terms.length > 0 && !selectedTermId) {
@@ -173,21 +180,27 @@ export const WelcomeModal: React.FC<Props> = ({
                   <LogIn className="h-3.5 w-3.5" />
                   Giriş Yap
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('register');
-                    setError(null);
-                  }}
-                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-bold transition ${
-                    mode === 'register'
-                      ? 'bg-white text-stone-900 shadow-xs dark:bg-stone-900 dark:text-stone-100'
-                      : 'text-stone-600 dark:text-stone-400'
-                  }`}
-                >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  Kayıt Ol
-                </button>
+                {!inviteOnly ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('register');
+                      setError(null);
+                    }}
+                    className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-bold transition ${
+                      mode === 'register'
+                        ? 'bg-white text-stone-900 shadow-xs dark:bg-stone-900 dark:text-stone-100'
+                        : 'text-stone-600 dark:text-stone-400'
+                    }`}
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    Kayıt Ol
+                  </button>
+                ) : (
+                  <span className="flex flex-1 items-center justify-center px-2 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    Test Modu (Sadece Admin)
+                  </span>
+                )}
               </div>
 
               <form onSubmit={handleSubmit} className="space-y-3">

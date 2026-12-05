@@ -22,6 +22,7 @@ export function loadUserWithRoles(db: Database.Database, userId: number): AuthUs
         u.id,
         u.username,
         u.selected_term_id,
+        u.is_active,
         t.code AS term_code,
         t.name AS term_name,
         t.kind AS term_kind
@@ -35,12 +36,13 @@ export function loadUserWithRoles(db: Database.Database, userId: number): AuthUs
         id: number;
         username: string;
         selected_term_id: number | null;
+        is_active: number;
         term_code: string | null;
         term_name: string | null;
         term_kind: 'donem' | 'staj' | null;
       }
     | undefined;
-  if (!user) return null;
+  if (!user || user.is_active === 0) return null;
 
   const roles = db
     .prepare('SELECT id, user_id, term_id, role FROM user_roles WHERE user_id = ?')

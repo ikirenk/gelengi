@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { ModuleContext } from '../../types.js';
 import { requireAdmin, requireAuth } from '../../middleware/auth.js';
 import { logAudit } from '../../utils/audit.js';
+import { hashPassword } from '../../utils/crypto.js';
 
 const termSchema = z.object({
   code: z.string().trim().min(2).max(24),
@@ -50,9 +51,60 @@ const toggleAdminSchema = z.object({
   is_admin: z.boolean(),
 });
 
+const toggleActiveSchema = z.object({
+  is_active: z.boolean(),
+});
+
+const adminCreateUserSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(3, 'Kullanıcı adı en az 3 karakter olmalı.')
+    .max(32, 'Kullanıcı adı en fazla 32 karakter olmalı.')
+    .regex(/^[a-zA-Z0-9_.-]+$/, 'Sadece harf, rakam, nokta, tire ve alt çizgi kullanılabilir.'),
+  password: z.string().min(6, 'Şifre en az 6 karakter olmalı.').max(128),
+  selected_term_id: z.number().int().positive().nullable().optional(),
+  is_admin: z.boolean().optional().default(false),
+});
+
+const settingsSchema = z.object({
+  test_mode_invite_only: z.boolean(),
+});
+
 export function createAdminRouter({ db }: ModuleContext): Router {
   const router = Router();
   router.use(requireAuth, requireAdmin);
+
+  router.get('/settings', (_req, res) => {
+    const row = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'test_mode_invite_only'")
+      .get() as { value: string } | undefined;
+    res.json({ test_mode_invite_only: row?.value === '1' });
+  });
+
+  router.patch('/settings', (req, res) => {
+    const parsed = settingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz ayar verisi.' });
+    }
+    db.prepare(
+      `
+      INSERT INTO app_settings (key, value, updated_at)
+      VALUES ('test_mode_invite_only', ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+    `
+    ).run(parsed.data.test_mode_invite_only ? '1' : '0');
+
+    logAudit(db, {
+      action: 'admin.settings_updated',
+      actorId: req.user!.id,
+      actorRole: 'admin',
+      targetType: 'settings',
+      meta: { test_mode_invite_only: parsed.data.test_mode_invite_only },
+    });
+
+    res.json({ test_mode_invite_only: parsed.data.test_mode_invite_only });
+  });
 
   router.get('/overview', (_req, res) => {
     const counts = {
@@ -77,6 +129,7 @@ export function createAdminRouter({ db }: ModuleContext): Router {
           u.id,
           u.username,
           u.selected_term_id,
+          u.is_active,
           t.name AS selected_term_name,
           u.created_at
         FROM users u
@@ -88,6 +141,7 @@ export function createAdminRouter({ db }: ModuleContext): Router {
       id: number;
       username: string;
       selected_term_id: number | null;
+      is_active: number;
       selected_term_name: string | null;
       created_at: string;
     }>;
@@ -145,10 +199,85 @@ export function createAdminRouter({ db }: ModuleContext): Router {
     res.json({ ok: true, user_id: userId, is_admin: parsed.data.is_admin });
   });
 
+  router.post('/users', (req, res) => {
+    const parsed = adminCreateUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz kullanıcı bilgileri.' });
+    }
+    const { username, password, selected_term_id, is_admin } = parsed.data;
+
+    const dup = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
+    if (dup) {
+      return res.status(409).json({ error: 'Bu kullanıcı adı zaten mevcut.' });
+    }
+
+    let termId: number | null = selected_term_id ?? null;
+    if (termId !== null) {
+      const termExists = db.prepare('SELECT id FROM terms WHERE id = ?').get(termId);
+      if (!termExists) {
+        return res.status(404).json({ error: 'Seçilen dönem/staj bulunamadı.' });
+      }
+    } else {
+      const firstTerm = db.prepare('SELECT id FROM terms ORDER BY sort_order ASC, id ASC LIMIT 1').get() as
+        | { id: number }
+        | undefined;
+      termId = firstTerm?.id ?? null;
+    }
+
+    const info = db
+      .prepare('INSERT INTO users (username, password_hash, selected_term_id, is_active) VALUES (?, ?, ?, 1)')
+      .run(username, hashPassword(password), termId);
+    const newId = Number(info.lastInsertRowid);
+
+    if (is_admin) {
+      db.prepare("INSERT OR IGNORE INTO user_roles (user_id, term_id, role) VALUES (?, NULL, 'admin')").run(newId);
+    }
+
+    logAudit(db, {
+      action: 'admin.user_created',
+      actorId: req.user!.id,
+      actorRole: 'admin',
+      targetType: 'user',
+      targetId: newId,
+      meta: { is_admin },
+    });
+
+    res.status(201).json({ ok: true, id: newId, username, is_admin });
+  });
+
+  router.patch('/users/:id/active', (req, res) => {
+    const userId = Number(req.params.id);
+    const parsed = toggleActiveSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz durum verisi.' });
+    }
+    if (userId === req.user!.id && !parsed.data.is_active) {
+      return res.status(400).json({ error: 'Kendi aktif oturumunuzu devre dışı bırakamazsınız.' });
+    }
+    const info = db
+      .prepare('UPDATE users SET is_active = ? WHERE id = ?')
+      .run(parsed.data.is_active ? 1 : 0, userId);
+    if (info.changes === 0) {
+      return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });
+    }
+
+    logAudit(db, {
+      action: parsed.data.is_active ? 'admin.user_enabled' : 'admin.user_disabled',
+      actorId: req.user!.id,
+      actorRole: 'admin',
+      targetType: 'user',
+      targetId: userId,
+    });
+
+    res.json({ ok: true, user_id: userId, is_active: parsed.data.is_active ? 1 : 0 });
+  });
+
   router.delete('/users/:id', (req, res) => {
     const userId = Number(req.params.id);
     if (userId === req.user!.id) {
-      return res.status(400).json({ error: 'Kendi hesabınızı buradan silemezsiniz.' });
+      return res.status(400).json({
+        error: 'Kendi hesabınızı buradan silemezsiniz. Önce yeni bir yönetici hesabı oluşturup ona giriş yapın, ardından bu hesabı silin.',
+      });
     }
     const info = db.prepare('DELETE FROM users WHERE id = ?').run(userId);
     if (info.changes === 0) {

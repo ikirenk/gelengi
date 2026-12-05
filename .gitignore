@@ -10,3 +10,4 @@ dontuploadtestdata/
 backend/src/scripts/importGenelCerrahi.ts
 .agents/
 Gelengi
+.deploy-commit

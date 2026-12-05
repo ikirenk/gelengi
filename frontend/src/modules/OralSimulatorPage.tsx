@@ -4,17 +4,20 @@ import {
   BookOpen,
   BrainCircuit,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Edit3,
   Eye,
   Flame,
   Mic,
   Plus,
   RotateCcw,
+  Search,
   Timer,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { MarkdownBlock } from '../components/MarkdownBlock';
-import { getAnonOralSm2Map, setAnonOralSm2State } from '../storage';
+import { getAnonOralSm2Map, getAnonTopicProgress, setAnonOralSm2State } from '../storage';
 import type { Course, OralQuestion, Term, TopicDetail, TopicListItem, User } from '../types';
 
 interface Props {
@@ -32,6 +35,8 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
   const [examiners, setExaminers] = useState<string[]>([]);
   const [examinerFilter, setExaminerFilter] = useState<string>('all');
   const [difficulty, setDifficulty] = useState<string>('all');
+  const [onlyStudied, setOnlyStudied] = useState(false);
+  const [summarySearch, setSummarySearch] = useState('');
   const [questions, setQuestions] = useState<OralQuestion[]>([]);
 
   // Aralıklı Tekrar (SM-2 / Anki) durumu
@@ -80,6 +85,16 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
     if (courseFilter !== 'all') params.set('course_id', courseFilter);
     if (examinerFilter !== 'all') params.set('examiner', examinerFilter);
     if (difficulty !== 'all') params.set('difficulty', difficulty);
+    if (onlyStudied) {
+      if (user) {
+        params.set('studiedOnly', 'true');
+      } else {
+        const completedIds = Object.entries(getAnonTopicProgress())
+          .filter(([, st]) => st === 'completed')
+          .map(([id]) => id);
+        params.set('topicIds', completedIds.join(','));
+      }
+    }
 
     const [qRes, sylRes] = await Promise.all([
       apiFetch<{ questions: OralQuestion[]; examiners?: string[] }>(
@@ -91,9 +106,13 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
     setExaminers(qRes.examiners || []);
     setCourses(sylRes.courses);
     setTopics(sylRes.topics);
-    setSelectedTopicId((prev) =>
-      prev && sylRes.topics.some((t) => t.id === prev) ? prev : sylRes.topics[0]?.id || null
-    );
+    setSelectedTopicId((prev) => {
+      if (prev && sylRes.topics.some((t) => t.id === prev)) return prev;
+      if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+        return sylRes.topics[0]?.id || null;
+      }
+      return null;
+    });
   };
 
   useEffect(() => {
@@ -101,7 +120,7 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
     setSm2Queue([]);
     setResult(null);
     loadSyllabusAndQuestions().catch(() => undefined);
-  }, [activeTerm?.id, activeTerm?.kind, courseFilter, examinerFilter, difficulty, user]);
+  }, [activeTerm?.id, activeTerm?.kind, courseFilter, examinerFilter, difficulty, onlyStudied, user]);
 
   useEffect(() => {
     if (!selectedTopicId || mode !== 'summaries') return;
@@ -129,6 +148,20 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
     const params = new URLSearchParams({ term_id: String(activeTerm.id) });
     if (courseFilter !== 'all') params.set('course_id', courseFilter);
     if (examinerFilter !== 'all') params.set('examiner', examinerFilter);
+    if (onlyStudied) {
+      if (user) {
+        params.set('studiedOnly', 'true');
+      } else {
+        const completedIds = Object.entries(getAnonTopicProgress())
+          .filter(([, st]) => st === 'completed')
+          .map(([id]) => id);
+        if (completedIds.length === 0) {
+          setSm2Notice('Henüz "Notunu Okudum" işaretlediğin bir konu yok. Ders Programından okuduklarını işaretle veya tüm konuları aç.');
+          return;
+        }
+        params.set('topicIds', completedIds.join(','));
+      }
+    }
     if (includeAll) params.set('includeAll', 'true');
 
     const res = await apiFetch<{ questions: OralQuestion[] }>(`/api/oral/study?${params.toString()}`);
@@ -385,6 +418,16 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
                 <option value="zor">Zor</option>
               </select>
             )}
+
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs font-semibold dark:border-stone-700 dark:bg-stone-900">
+              <input
+                type="checkbox"
+                checked={onlyStudied}
+                onChange={(e) => setOnlyStudied(e.target.checked)}
+                className="accent-clinic-teal"
+              />
+              <span>Sadece Notunu Okuduğum Konular</span>
+            </label>
           </div>
 
           {mode === 'sm2' ? (
@@ -697,50 +740,104 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
 
       {/* Sözlü Konu Özetleri Sekmesi */}
       {mode === 'summaries' && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
-          <div className="space-y-1.5 rounded-2xl border border-stone-200 bg-white p-3 lg:col-span-1 dark:border-stone-800 dark:bg-clinic-darkSurface">
-            <div className="px-2 py-1 text-xs font-bold text-stone-500">Sözlü Konu Modülleri</div>
-            {topics.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setSelectedTopicId(t.id)}
-                className={`block w-full rounded-xl px-3 py-2 text-left text-xs font-semibold transition ${
-                  selectedTopicId === t.id
-                    ? 'bg-clinic-teal text-white'
-                    : 'hover:bg-stone-100 dark:hover:bg-stone-800'
-                }`}
-              >
-                {t.title}
-              </button>
-            ))}
+        <div className="space-y-3">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-stone-400" />
+            <input
+              type="search"
+              value={summarySearch}
+              onChange={(e) => setSummarySearch(e.target.value)}
+              placeholder="Sözlü konu modüllerinde ara..."
+              className="w-full rounded-xl border border-stone-200 bg-white py-2 pl-9 pr-3 text-xs focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-clinic-darkSurface"
+            />
           </div>
 
-          <div className="space-y-4 lg:col-span-2">
-            {topicDetail ? (
-              <>
-                <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-5 dark:border-amber-900 dark:bg-amber-950/30">
-                  <h2 className="mb-2 text-sm font-bold text-amber-900 dark:text-amber-300">
-                    {topicDetail.title} — High-Yield Sözlü Özeti
-                  </h2>
-                  <MarkdownBlock
-                    content={topicDetail.oral_super_summary || 'Bu konu için sözlü özeti henüz eklenmemiş.'}
-                  />
-                </div>
-                <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
-                  <h2 className="mb-2 text-sm font-bold text-clinic-teal">
-                    {topicDetail.title} — Normal Sözlü Özeti
-                  </h2>
-                  <MarkdownBlock
-                    content={topicDetail.oral_summary || 'Bu konu için normal sözlü özeti henüz eklenmemiş.'}
-                  />
-                </div>
-              </>
-            ) : (
-              <div className="rounded-2xl border border-stone-200 bg-white p-6 text-xs text-stone-500 dark:border-stone-800 dark:bg-clinic-darkSurface">
-                Okumak için soldan bir konu seçin.
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+            <div className="space-y-1.5 rounded-2xl border border-stone-200 bg-white p-3 lg:col-span-1 dark:border-stone-800 dark:bg-clinic-darkSurface">
+              <div className="px-2 py-1 text-xs font-bold text-stone-500">
+                Sözlü Konu Modülleri (Üzerine basarak aç)
               </div>
-            )}
+              {topics
+                .filter((t) =>
+                  summarySearch.trim()
+                    ? t.title.toLowerCase().includes(summarySearch.trim().toLowerCase())
+                    : true
+                )
+                .map((t) => {
+                  const isSelected = selectedTopicId === t.id;
+                  return (
+                    <div key={t.id} className="space-y-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedTopicId((prev) => (prev === t.id ? null : t.id))}
+                        className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold transition ${
+                          isSelected
+                            ? 'bg-clinic-teal text-white'
+                            : 'hover:bg-stone-100 dark:hover:bg-stone-800'
+                        }`}
+                      >
+                        <span className="truncate">{t.title}</span>
+                        {isSelected ? (
+                          <ChevronDown className="h-4 w-4 shrink-0 lg:hidden" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4 shrink-0 lg:hidden" />
+                        )}
+                      </button>
+
+                      {/* Mobil Akordeon İçeriği */}
+                      {isSelected && topicDetail && topicDetail.id === t.id && (
+                        <div className="space-y-3 pb-2 lg:hidden">
+                          <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                            <h3 className="mb-1.5 text-xs font-bold text-amber-900 dark:text-amber-300">
+                              High-Yield Sözlü Özeti
+                            </h3>
+                            <MarkdownBlock
+                              content={
+                                topicDetail.oral_super_summary || 'Bu konu için sözlü özeti henüz eklenmemiş.'
+                              }
+                            />
+                          </div>
+                          <div className="rounded-xl border border-stone-200 bg-stone-50 p-4 dark:border-stone-700 dark:bg-stone-900/50">
+                            <h3 className="mb-1.5 text-xs font-bold text-clinic-teal">Normal Sözlü Özeti</h3>
+                            <MarkdownBlock
+                              content={
+                                topicDetail.oral_summary || 'Bu konu için normal sözlü özeti henüz eklenmemiş.'
+                              }
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+            </div>
+
+            <div className="hidden space-y-4 lg:col-span-2 lg:block">
+              {topicDetail && selectedTopicId === topicDetail.id ? (
+                <>
+                  <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-5 dark:border-amber-900 dark:bg-amber-950/30">
+                    <h2 className="mb-2 text-sm font-bold text-amber-900 dark:text-amber-300">
+                      {topicDetail.title} — High-Yield Sözlü Özeti
+                    </h2>
+                    <MarkdownBlock
+                      content={topicDetail.oral_super_summary || 'Bu konu için sözlü özeti henüz eklenmemiş.'}
+                    />
+                  </div>
+                  <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
+                    <h2 className="mb-2 text-sm font-bold text-clinic-teal">
+                      {topicDetail.title} — Normal Sözlü Özeti
+                    </h2>
+                    <MarkdownBlock
+                      content={topicDetail.oral_summary || 'Bu konu için normal sözlü özeti henüz eklenmemiş.'}
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="rounded-2xl border border-stone-200 bg-white p-6 text-xs text-stone-500 dark:border-stone-800 dark:bg-clinic-darkSurface">
+                  Okumak için soldan bir konu seçin.
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

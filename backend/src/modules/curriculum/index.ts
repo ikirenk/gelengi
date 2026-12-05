@@ -119,6 +119,15 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
       .all(termId) as Array<{ id: number; term_id: number; name: string; color: string; sort_order: number }>;
 
     const userId = req.user?.id ?? null;
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const params: unknown[] = [userId ?? -1, termId];
+    let searchSql = '';
+    if (search) {
+      const pat = `%${search}%`;
+      searchSql =
+        ' AND (t.title LIKE ? OR t.summary LIKE ? OR t.super_summary LIKE ? OR t.oral_summary LIKE ? OR t.oral_super_summary LIKE ? OR t.high_yield_traps LIKE ?)';
+      params.push(pat, pat, pat, pat, pat, pat);
+    }
 
     const topics = db
       .prepare(
@@ -141,11 +150,11 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
         FROM topics t
         JOIN courses c ON c.id = t.course_id
         LEFT JOIN topic_progress tp ON tp.topic_id = t.id AND tp.user_id = ?
-        WHERE c.term_id = ?
+        WHERE c.term_id = ?${searchSql}
         ORDER BY t.week_number ASC, t.day_of_week ASC, t.start_time ASC, t.schedule_order ASC, t.id ASC
       `
       )
-      .all(userId ?? -1, termId);
+      .all(...params);
 
     res.json({ term, courses, topics });
   });

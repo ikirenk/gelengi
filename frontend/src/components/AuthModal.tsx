@@ -17,9 +17,16 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
   const [selectedTermId, setSelectedTermId] = useState<number | ''>('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [inviteOnly, setInviteOnly] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    apiFetch<{ invite_only: boolean }>('/api/auth/registration-status')
+      .then((d) => {
+        setInviteOnly(Boolean(d.invite_only));
+        if (d.invite_only) setMode('login');
+      })
+      .catch(() => undefined);
     apiFetch<{ terms: Term[] }>('/api/curriculum/terms')
       .then((d) => {
         setTerms(d.terms);
@@ -147,16 +154,22 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
         </form>
 
         <div className="mt-4 flex items-center justify-between border-t border-stone-200 pt-3 text-xs dark:border-stone-700">
-          <button
-            type="button"
-            onClick={() => {
-              setMode(mode === 'login' ? 'register' : 'login');
-              setError('');
-            }}
-            className="font-medium text-clinic-teal hover:underline"
-          >
-            {mode === 'login' ? 'Hesabım yok, oluştur' : 'Zaten hesabım var'}
-          </button>
+          {inviteOnly ? (
+            <span className="text-amber-700 dark:text-amber-300">
+              Test modu aktif: hesaplar yalnızca yönetici tarafından açılır.
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setMode(mode === 'login' ? 'register' : 'login');
+                setError('');
+              }}
+              className="font-medium text-clinic-teal hover:underline"
+            >
+              {mode === 'login' ? 'Hesabım yok, oluştur' : 'Zaten hesabım var'}
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}

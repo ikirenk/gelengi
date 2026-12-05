@@ -18,6 +18,9 @@ export function openDatabase(dbPath: string): Database.Database {
   if (!userCols.some((c) => c.name === 'selected_term_id')) {
     db.exec('ALTER TABLE users ADD COLUMN selected_term_id INTEGER REFERENCES terms(id) ON DELETE SET NULL');
   }
+  if (!userCols.some((c) => c.name === 'is_active')) {
+    db.exec('ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+  }
 
   const topicCols = db.prepare('PRAGMA table_info(topics)').all() as Array<{ name: string }>;
   if (!topicCols.some((c) => c.name === 'lesson_date')) {

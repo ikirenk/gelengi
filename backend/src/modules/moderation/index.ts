@@ -32,9 +32,9 @@ export function createModerationRouter({ db }: ModuleContext): Router {
       )
       .all(termId);
 
-    const users = db
-      .prepare('SELECT id, username FROM users ORDER BY username ASC')
-      .all();
+    const users = req.user?.isAdmin
+      ? db.prepare('SELECT id, username FROM users WHERE is_active = 1 ORDER BY username ASC').all()
+      : [];
 
     res.json({ term, members, users });
   });

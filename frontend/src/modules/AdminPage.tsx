@@ -24,6 +24,7 @@ interface AdminUserRow {
   username: string;
   selected_term_id: number | null;
   selected_term_name: string | null;
+  is_active: number;
   created_at: string;
   isAdmin: boolean;
   roles: Array<{ role: string; term_name: string | null }>;
@@ -60,22 +61,31 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
   const [deckName, setDeckName] = useState('');
   const [deckDesc, setDeckDesc] = useState('');
 
+  const [inviteOnly, setInviteOnly] = useState(false);
+  const [newUsername, setNewUsername] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newUserTermId, setNewUserTermId] = useState<number>(1);
+  const [newUserIsAdmin, setNewUserIsAdmin] = useState(false);
+
   const loadAll = async () => {
-    const [ov, tRes, uRes, dRes] = await Promise.all([
+    const [ov, tRes, uRes, dRes, sRes] = await Promise.all([
       apiFetch<{ counts: AdminOverview }>('/api/admin/overview'),
       apiFetch<{ terms: Term[] }>('/api/curriculum/terms'),
       apiFetch<{ users: AdminUserRow[] }>('/api/admin/users'),
       apiFetch<{ decks: Deck[] }>('/api/flashcards/decks'),
+      apiFetch<{ test_mode_invite_only: boolean }>('/api/admin/settings'),
     ]);
     setOverview(ov.counts);
     setTerms(tRes.terms);
     setUsers(uRes.users);
     setDecks(dRes.decks);
+    setInviteOnly(Boolean(sRes.test_mode_invite_only));
 
     if (tRes.terms.length > 0) {
       const firstId = tRes.terms[0].id;
       setCourseTermId((prev) => (tRes.terms.some((t) => t.id === prev) ? prev : firstId));
       setDeckTermId((prev) => (tRes.terms.some((t) => t.id === prev) ? prev : firstId));
+      setNewUserTermId((prev) => (tRes.terms.some((t) => t.id === prev) ? prev : firstId));
       const allCourses: Course[] = [];
       for (const t of tRes.terms) {
         const s = await apiFetch<{ courses: Course[] }>(`/api/curriculum/terms/${t.id}/syllabus`);
@@ -194,6 +204,57 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
       await loadAll();
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Silinemedi.');
+    }
+  };
+
+  const toggleInviteOnly = async () => {
+    setMsg('');
+    try {
+      const next = !inviteOnly;
+      await apiFetch('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ test_mode_invite_only: next }),
+      });
+      setInviteOnly(next);
+      setMsg(next ? 'Test modu açıldı: dışarıdan yeni kayıt kapatıldı.' : 'Test modu kapatıldı: herkese açık kayıt açıldı.');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Ayar güncellenemedi.');
+    }
+  };
+
+  const createUserByAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg('');
+    try {
+      await apiFetch('/api/admin/users', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: newUsername,
+          password: newPassword,
+          selected_term_id: newUserTermId,
+          is_admin: newUserIsAdmin,
+        }),
+      });
+      setNewUsername('');
+      setNewPassword('');
+      setNewUserIsAdmin(false);
+      setMsg('Yeni hesap oluşturuldu.');
+      await loadAll();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Hesap oluşturulamadı.');
+    }
+  };
+
+  const toggleUserActive = async (u: AdminUserRow) => {
+    setMsg('');
+    try {
+      await apiFetch(`/api/admin/users/${u.id}/active`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_active: u.is_active === 0 }),
+      });
+      await loadAll();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Durum güncellenemedi.');
     }
   };
 
@@ -498,48 +559,146 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
       )}
 
       {tab === 'users' && (
-        <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
-          <h2 className="mb-3 flex items-center gap-1.5 text-sm font-bold">
-            <Users className="h-4 w-4 text-clinic-teal" /> Kayıtlı Kullanıcılar ({users.length})
-          </h2>
-          <div className="space-y-2">
-            {users.map((u) => (
-              <div
-                key={u.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 px-3.5 py-2.5 text-xs dark:border-stone-700"
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div>
+              <div className="font-bold text-stone-900 dark:text-stone-100">
+                Test Modu (Yalnızca Admin Hesap Açabilir)
+              </div>
+              <div className="text-stone-500">
+                Açıkken giriş ekranında yeni kayıt kapalı olur; yeni hesapları sadece aşağıdan admin ekler.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={toggleInviteOnly}
+              className={`rounded-xl px-4 py-2 font-bold text-white ${
+                inviteOnly ? 'bg-clinic-amber hover:bg-amber-700' : 'bg-stone-600 hover:bg-stone-700'
+              }`}
+            >
+              {inviteOnly ? 'Test Modu Açık (Kapat)' : 'Test Modu Kapalı (Aç)'}
+            </button>
+          </div>
+
+          <form
+            onSubmit={createUserByAdmin}
+            className="rounded-2xl border border-stone-200 bg-white p-5 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface"
+          >
+            <h2 className="mb-3 flex items-center gap-1.5 text-sm font-bold">
+              <Plus className="h-4 w-4 text-clinic-teal" /> Yeni Kullanıcı / Yönetici Oluştur
+            </h2>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+              <input
+                required
+                minLength={3}
+                value={newUsername}
+                onChange={(e) => setNewUsername(e.target.value)}
+                placeholder="Kullanıcı adı"
+                className="rounded-xl border border-stone-300 bg-white px-3 py-2 dark:border-stone-700 dark:bg-stone-900"
+              />
+              <input
+                required
+                minLength={6}
+                type="password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="Parola (min 6)"
+                className="rounded-xl border border-stone-300 bg-white px-3 py-2 dark:border-stone-700 dark:bg-stone-900"
+              />
+              <select
+                value={newUserTermId}
+                onChange={(e) => setNewUserTermId(Number(e.target.value))}
+                className="rounded-xl border border-stone-300 bg-white px-3 py-2 dark:border-stone-700 dark:bg-stone-900"
               >
-                <div>
-                  <span className="font-bold">{u.username}</span>
-                  <span className="ml-2 text-stone-500">
-                    {u.selected_term_name || 'Dönem/staj seçilmemiş'}
-                  </span>
-                  {u.isAdmin && (
-                    <span className="ml-2 rounded bg-amber-100 px-2 py-0.5 font-semibold text-amber-800">
-                      Admin
+                {terms.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                className="rounded-xl bg-clinic-teal px-4 py-2 font-semibold text-white hover:bg-emerald-800"
+              >
+                Hesap Ekle
+              </button>
+            </div>
+            <label className="mt-2.5 inline-flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={newUserIsAdmin}
+                onChange={(e) => setNewUserIsAdmin(e.target.checked)}
+                className="accent-clinic-teal"
+              />
+              <span>Yönetici (Admin) yetkisi ver</span>
+            </label>
+          </form>
+
+          <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <h2 className="mb-1 flex items-center gap-1.5 text-sm font-bold">
+              <Users className="h-4 w-4 text-clinic-teal" /> Kayıtlı Kullanıcılar ({users.length})
+            </h2>
+            <p className="mb-3 text-[11px] text-stone-500">
+              Güvenlik gereği açık olan kendi hesabını silemezsin. Örneğin <code>demo_admin</code> hesabını kaldırmak için yukarıdan kendi admin hesabını oluşturup onunla giriş yap, ardından eski hesabı sil veya devre dışı bırak.
+            </p>
+            <div className="space-y-2">
+              {users.map((u) => (
+                <div
+                  key={u.id}
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                    u.is_active === 0
+                      ? 'border-rose-200 bg-rose-50/40 opacity-75 dark:border-rose-900 dark:bg-rose-950/20'
+                      : 'border-stone-200 dark:border-stone-700'
+                  }`}
+                >
+                  <div>
+                    <span className="font-bold">{u.username}</span>
+                    <span className="ml-2 text-stone-500">
+                      {u.selected_term_name || 'Dönem/staj seçilmemiş'}
                     </span>
+                    {u.isAdmin && (
+                      <span className="ml-2 rounded bg-amber-100 px-2 py-0.5 font-semibold text-amber-800">
+                        Admin
+                      </span>
+                    )}
+                    {u.is_active === 0 && (
+                      <span className="ml-2 rounded bg-rose-100 px-2 py-0.5 font-semibold text-rose-800">
+                        Devre Dışı
+                      </span>
+                    )}
+                  </div>
+
+                  {u.id !== user.id ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => toggleUserActive(u)}
+                        className="rounded-lg border border-stone-300 px-2.5 py-1 font-semibold hover:bg-stone-50 dark:border-stone-700"
+                      >
+                        {u.is_active === 0 ? 'Aktifleştir' : 'Devre Dışı Bırak'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => toggleAdmin(u)}
+                        className="rounded-lg border border-stone-300 px-2.5 py-1 font-semibold hover:bg-stone-50 dark:border-stone-700"
+                      >
+                        {u.isAdmin ? 'Adminliği Kaldır' : 'Admin Yap'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteUser(u.id)}
+                        title="Kullanıcıyı sil"
+                        className="rounded p-1 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-[11px] font-semibold text-clinic-teal">Aktif Oturumun</span>
                   )}
                 </div>
-
-                {u.id !== user.id && (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => toggleAdmin(u)}
-                      className="rounded-lg border border-stone-300 px-2.5 py-1 font-semibold hover:bg-stone-50 dark:border-stone-700"
-                    >
-                      {u.isAdmin ? 'Adminliği Kaldır' : 'Admin Yap'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => deleteUser(u.id)}
-                      className="rounded p-1 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
         </div>
       )}

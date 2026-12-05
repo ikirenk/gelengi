@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,15 +39,47 @@ export function createApp(config: AppConfig, customDb?: Database.Database): AppI
   app.use(cookieParser());
   app.use(createAuthMiddleware(db, config));
 
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  let appVersion = '0.1.0';
+  let gitCommit = process.env.GIT_COMMIT || '';
+  try {
+    const pkgPath = path.resolve(currentDir, '../package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+      if (pkg.version) appVersion = pkg.version;
+    }
+  } catch {
+    // Varsayılan sürümü koru
+  }
+  if (!gitCommit) {
+    try {
+      gitCommit = execSync('git rev-parse --short HEAD', {
+        cwd: path.resolve(currentDir, '../..'),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+        .toString()
+        .trim();
+    } catch {
+      const markerPath = path.resolve(currentDir, '../../.deploy-commit');
+      if (fs.existsSync(markerPath)) {
+        gitCommit = fs.readFileSync(markerPath, 'utf8').trim();
+      }
+    }
+  }
+
   app.get('/api/health', (_req, res) => {
     const row = db.prepare('SELECT 1 AS ok').get() as { ok: number };
-    res.json({ status: row.ok === 1 ? 'ok' : 'error', app: 'Gelengi' });
+    res.json({
+      status: row.ok === 1 ? 'ok' : 'error',
+      app: 'Gelengi',
+      version: appVersion,
+      commit: gitCommit || 'unknown',
+    });
   });
 
   mountModules(app, { db, config });
 
   // Production modunda derlenmiş frontend/dist statik dosyalarını servis et
-  const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const frontendDist = path.resolve(currentDir, '../../frontend/dist');
   if (config.nodeEnv === 'production' && fs.existsSync(frontendDist)) {
     app.use(

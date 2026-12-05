@@ -531,4 +531,163 @@ describe('Gelengi API entegrasyon testleri', () => {
     expect(hit.topic_id).toBe(tp1);
     expect(hit.topic_title).toBe('Meme Kardeş Testi-1');
   });
+
+  it('GET /api/health sürüm ve commit bilgisi döndürür', async () => {
+    const res = await request(app).get('/api/health');
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('ok');
+    expect(typeof res.body.version).toBe('string');
+    expect(typeof res.body.commit).toBe('string');
+  });
+
+  it('admin yeni yönetici/kullanıcı oluşturabilir, devre dışı bırakabilir, silebilir ve Test Modu kaydı kapatır', async () => {
+    const adminToken = await loginAs('demo_admin');
+
+    // Yeni bir yönetici hesabı oluştur
+    const createRes = await request(app)
+      .post('/api/admin/users')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ username: 'yeni_yonetici', password: 'guclu-parola-123', is_admin: true });
+    expect(createRes.status).toBe(201);
+    const yeniAdminId = createRes.body.id as number;
+
+    // İkinci bir test kullanıcısı oluştur (devre dışı bırakma testi için)
+    const createStudent = await request(app)
+      .post('/api/admin/users')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ username: 'kilitleme_testi', password: 'guclu-parola-123', is_admin: false });
+    expect(createStudent.status).toBe(201);
+    const studentId = createStudent.body.id as number;
+
+    // Yeni yöneticiyle giriş yapıp kendi hesabını silmeye çalışınca 400 alınır, başkasını silebilir
+    const yeniAdminToken = await loginAs('yeni_yonetici', 'guclu-parola-123');
+    const selfDel = await request(app)
+      .delete(`/api/admin/users/${yeniAdminId}`)
+      .set('Authorization', `Bearer ${yeniAdminToken}`);
+    expect(selfDel.status).toBe(400);
+
+    // Devre dışı bırakılan kullanıcı giriş yapamaz ve /me oturumu düşer
+    const disableRes = await request(app)
+      .patch(`/api/admin/users/${studentId}/active`)
+      .set('Authorization', `Bearer ${yeniAdminToken}`)
+      .send({ is_active: false });
+    expect(disableRes.status).toBe(200);
+    expect(disableRes.body.is_active).toBe(0);
+
+    const lockedLogin = await request(app)
+      .post('/api/auth/login')
+      .send({ username: 'kilitleme_testi', password: 'guclu-parola-123' });
+    expect(lockedLogin.status).toBe(403);
+
+    // Kullanıcıyı tekrar aktif et
+    const enableRes = await request(app)
+      .patch(`/api/admin/users/${studentId}/active`)
+      .set('Authorization', `Bearer ${yeniAdminToken}`)
+      .send({ is_active: true });
+    expect(enableRes.status).toBe(200);
+    const unlockedToken = await loginAs('kilitleme_testi', 'guclu-parola-123');
+    expect(unlockedToken).toBeTruthy();
+
+    // Test modu (yalnızca admin hesap açabilir)
+    const testModeOn = await request(app)
+      .patch('/api/admin/settings')
+      .set('Authorization', `Bearer ${yeniAdminToken}`)
+      .send({ test_mode_invite_only: true });
+    expect(testModeOn.status).toBe(200);
+    expect(testModeOn.body.test_mode_invite_only).toBe(true);
+
+    const regStatus = await request(app).get('/api/auth/registration-status');
+    expect(regStatus.status).toBe(200);
+    expect(regStatus.body.invite_only).toBe(true);
+
+    const blockedReg = await request(app)
+      .post('/api/auth/register')
+      .send({ username: 'disardan_kayit', password: 'guclu-parola-123' });
+    expect(blockedReg.status).toBe(403);
+
+    // Test modunu kapat ve oluşturulan test hesaplarını temizle
+    await request(app)
+      .patch('/api/admin/settings')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ test_mode_invite_only: false });
+
+    const delYeniAdmin = await request(app)
+      .delete(`/api/admin/users/${yeniAdminId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(delYeniAdmin.status).toBe(200);
+  });
+
+  it('moderasyon ekip listesinde kullanıcı adlarını yalnızca admin görür', async () => {
+    const adminToken = await loginAs('demo_admin');
+    const modToken = await loginAs('demo_mod');
+
+    const adminTeam = await request(app)
+      .get('/api/moderation/terms/4/team')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(adminTeam.status).toBe(200);
+    expect(Array.isArray(adminTeam.body.users)).toBe(true);
+    expect(adminTeam.body.users.length).toBeGreaterThan(0);
+
+    const modTeam = await request(app)
+      .get('/api/moderation/terms/4/team')
+      .set('Authorization', `Bearer ${modToken}`);
+    expect(modTeam.status).toBe(200);
+    expect(modTeam.body.users).toEqual([]);
+  });
+
+  it('flashcard SM-2 istatistikleri, müfredat özet arama, sözlü okunan filtre ve kişisel karalama çalışır', async () => {
+    const studentToken = await loginAs('demo_ogrenci');
+
+    // Flashcard SM-2 stats
+    const statsRes = await request(app)
+      .get('/api/flashcards/stats?termId=4')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(statsRes.status).toBe(200);
+    expect(statsRes.body.total).toBeGreaterThan(0);
+    expect(Array.isArray(statsRes.body.upcoming_7d)).toBe(true);
+    expect(statsRes.body.upcoming_7d.length).toBe(7);
+
+    // Müfredat ?search= özet içinde arama
+    const searchRes = await request(app).get(
+      '/api/curriculum/terms/4/syllabus?search=plastron'
+    );
+    expect(searchRes.status).toBe(200);
+    expect(searchRes.body.topics.some((t: { id: number }) => t.id === 1)).toBe(true);
+
+    // Kişisel not + kalem çizimi kaydet ve oku
+    const saveNote = await request(app)
+      .put('/api/notes/topics/1/personal')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({
+        text_note: 'Sözlü için kritik nokta',
+        strokes_json: JSON.stringify([{ color: '#111827', width: 2.5, points: [[10, 10], [20, 25]] }]),
+        canvas_height: 820,
+      });
+    expect(saveNote.status).toBe(200);
+    expect(saveNote.body.note.canvas_height).toBe(820);
+
+    const getNote = await request(app)
+      .get('/api/notes/topics/1/personal')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(getNote.status).toBe(200);
+    expect(getNote.body.note.text_note).toBe('Sözlü için kritik nokta');
+
+    // Sözlü çalışmada studiedOnly=true yalnızca Notunu Okudum (completed) konuları getirir
+    const oralEmpty = await request(app)
+      .get('/api/oral/study?term_id=4&studiedOnly=true&includeAll=true')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(oralEmpty.status).toBe(200);
+    const beforeCount = oralEmpty.body.questions.length;
+
+    await request(app)
+      .patch('/api/curriculum/topics/1/progress')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ status: 'completed' });
+
+    const oralAfter = await request(app)
+      .get('/api/oral/study?term_id=4&studiedOnly=true&includeAll=true')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(oralAfter.status).toBe(200);
+    expect(oralAfter.body.questions.length).toBeGreaterThanOrEqual(beforeCount);
+  });
 });

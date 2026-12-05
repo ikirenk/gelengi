@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import type { ModuleContext } from '../../types.js';
-import { computeSm2 } from '../flashcards/index.js';
+import { computeSm2, expandSiblingTopicIds } from '../flashcards/index.js';
 
 const scoreSchema = z.object({
   answers: z
@@ -30,6 +30,8 @@ export function createOralRouter({ db }: ModuleContext): Router {
     const courseId = req.query.course_id ? Number(req.query.course_id) : null;
     const difficulty = typeof req.query.difficulty === 'string' ? req.query.difficulty : null;
     const examiner = typeof req.query.examiner === 'string' ? req.query.examiner.trim() : '';
+    const studiedOnly = req.query.studiedOnly === 'true';
+    const topicIdsRaw = typeof req.query.topicIds === 'string' ? req.query.topicIds : null;
 
     const clauses: string[] = ["t.kind = 'staj'"];
     const params: unknown[] = [];
@@ -69,6 +71,33 @@ export function createOralRouter({ db }: ModuleContext): Router {
       }
     }
     const examiners = Array.from(examinerSet).sort((a, b) => a.localeCompare(b, 'tr'));
+
+    if (topicIdsRaw !== null) {
+      const rawIds = topicIdsRaw
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      if (rawIds.length === 0) {
+        return res.json({ questions: [], examiners });
+      }
+      const ids = expandSiblingTopicIds(db, rawIds);
+      clauses.push(`oq.topic_id IN (${ids.map(() => '?').join(',')})`);
+      params.push(...ids);
+    } else if (studiedOnly) {
+      if (!req.user) {
+        return res.json({ questions: [], examiners });
+      }
+      const completedRows = db
+        .prepare("SELECT topic_id FROM topic_progress WHERE user_id = ? AND status = 'completed'")
+        .all(req.user.id) as Array<{ topic_id: number }>;
+      const rawIds = completedRows.map((r) => r.topic_id);
+      if (rawIds.length === 0) {
+        return res.json({ questions: [], examiners });
+      }
+      const ids = expandSiblingTopicIds(db, rawIds);
+      clauses.push(`oq.topic_id IN (${ids.map(() => '?').join(',')})`);
+      params.push(...ids);
+    }
 
     if (difficulty && ['kolay', 'orta', 'zor'].includes(difficulty)) {
       clauses.push('oq.difficulty = ?');
@@ -111,6 +140,8 @@ export function createOralRouter({ db }: ModuleContext): Router {
     const courseId = req.query.course_id ? Number(req.query.course_id) : null;
     const topicId = req.query.topic_id ? Number(req.query.topic_id) : null;
     const examiner = typeof req.query.examiner === 'string' ? req.query.examiner.trim() : '';
+    const studiedOnly = req.query.studiedOnly === 'true';
+    const topicIdsRaw = typeof req.query.topicIds === 'string' ? req.query.topicIds : null;
     const includeAll = req.query.includeAll === 'true';
     const userId = req.user?.id ?? -1;
 
@@ -134,6 +165,32 @@ export function createOralRouter({ db }: ModuleContext): Router {
     if (topicId && !Number.isNaN(topicId)) {
       clauses.push('oq.topic_id = ?');
       params.push(topicId);
+    }
+    if (topicIdsRaw !== null) {
+      const rawIds = topicIdsRaw
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      if (rawIds.length === 0) {
+        return res.json({ questions: [] });
+      }
+      const ids = expandSiblingTopicIds(db, rawIds);
+      clauses.push(`oq.topic_id IN (${ids.map(() => '?').join(',')})`);
+      params.push(...ids);
+    } else if (studiedOnly) {
+      if (!req.user) {
+        return res.json({ questions: [] });
+      }
+      const completedRows = db
+        .prepare("SELECT topic_id FROM topic_progress WHERE user_id = ? AND status = 'completed'")
+        .all(req.user.id) as Array<{ topic_id: number }>;
+      const rawIds = completedRows.map((r) => r.topic_id);
+      if (rawIds.length === 0) {
+        return res.json({ questions: [] });
+      }
+      const ids = expandSiblingTopicIds(db, rawIds);
+      clauses.push(`oq.topic_id IN (${ids.map(() => '?').join(',')})`);
+      params.push(...ids);
     }
     if (examiner) {
       clauses.push('oq.examiner_surname LIKE ?');

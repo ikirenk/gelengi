@@ -14,6 +14,7 @@ import {
 import { apiFetch } from '../api';
 import { CardOriginBadge } from '../components/CardOriginBadge';
 import { MarkdownBlock } from '../components/MarkdownBlock';
+import { PersonalScratchpad } from '../components/PersonalScratchpad';
 import {
   canUserModerateTerm,
   getAnonTopicProgress,
@@ -291,7 +292,12 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
         </div>
 
         <div className="pt-4">
-          {tab === 'ozet' && <MarkdownBlock content={topic.summary} />}
+          {tab === 'ozet' && (
+            <div>
+              <MarkdownBlock content={topic.summary} />
+              <PersonalScratchpad topicId={topic.id} user={user} />
+            </div>
+          )}
 
           {tab === 'super' && (
             <div className="space-y-4">
@@ -306,6 +312,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
                   <MarkdownBlock content={topic.high_yield_traps} />
                 </div>
               )}
+              <PersonalScratchpad topicId={topic.id} user={user} />
             </div>
           )}
 
@@ -337,6 +344,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
                 </div>
                 <MarkdownBlock content={topic.oral_super_summary || 'Henüz sözlü süper özeti eklenmemiş.'} />
               </div>
+              <PersonalScratchpad topicId={topic.id} user={user} />
             </div>
           )}
 

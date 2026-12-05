@@ -28,7 +28,23 @@ const profileSchema = z.object({
 export function createAuthRouter({ db, config }: ModuleContext): Router {
   const router = Router();
 
+  const isInviteOnlyMode = (): boolean => {
+    const row = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'test_mode_invite_only'")
+      .get() as { value: string } | undefined;
+    return row?.value === '1';
+  };
+
+  router.get('/registration-status', (_req, res) => {
+    res.json({ invite_only: isInviteOnlyMode() });
+  });
+
   router.post('/register', (req, res) => {
+    if (isInviteOnlyMode()) {
+      return res.status(403).json({
+        error: 'Test modu aktif: Yeni hesaplar şu anda yalnızca yönetici tarafından açılabilir.',
+      });
+    }
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz bilgiler.' });
@@ -89,8 +105,8 @@ export function createAuthRouter({ db, config }: ModuleContext): Router {
     const { username, password } = parsed.data;
 
     const row = db
-      .prepare('SELECT id, username, password_hash FROM users WHERE username = ?')
-      .get(username) as { id: number; username: string; password_hash: string } | undefined;
+      .prepare('SELECT id, username, password_hash, is_active FROM users WHERE username = ?')
+      .get(username) as { id: number; username: string; password_hash: string; is_active: number } | undefined;
 
     if (!row || !verifyPassword(password, row.password_hash)) {
       logAudit(db, {
@@ -100,6 +116,10 @@ export function createAuthRouter({ db, config }: ModuleContext): Router {
         status: 'denied',
       });
       return res.status(401).json({ error: 'Kullanıcı adı veya şifre hatalı.' });
+    }
+
+    if (row.is_active === 0) {
+      return res.status(403).json({ error: 'Bu hesap yönetici tarafından devre dışı bırakıldı.' });
     }
 
     const user = loadUserWithRoles(db, row.id)!;

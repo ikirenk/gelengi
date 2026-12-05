@@ -8,6 +8,7 @@ import {
   FileSpreadsheet,
   Flame,
   QrCode,
+  Search,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { CsvImportPanel } from '../components/CsvImportPanel';
@@ -57,20 +58,28 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
   const [courseFilter, setCourseFilter] = useState<number | 'all'>('all');
   const [qrPrefs, setQrPrefs] = useState(() => getQrReminderPrefs());
   const [showCsvImport, setShowCsvImport] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
 
-  const loadSyllabus = async () => {
+  const loadSyllabus = async (q = searchQuery) => {
     if (!activeTerm) return;
+    const qs = q.trim() ? `?search=${encodeURIComponent(q.trim())}` : '';
     const d = await apiFetch<{ courses: Course[]; topics: TopicListItem[] }>(
-      `/api/curriculum/terms/${activeTerm.id}/syllabus`
+      `/api/curriculum/terms/${activeTerm.id}/syllabus${qs}`
     );
     setCourses(d.courses);
     setTopics(d.topics);
-    setCourseFilter('all');
   };
 
   useEffect(() => {
-    loadSyllabus().catch(() => undefined);
-  }, [activeTerm?.id, user]);
+    setCourseFilter('all');
+  }, [activeTerm?.id]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      loadSyllabus(searchQuery).catch(() => undefined);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [activeTerm?.id, user, searchQuery]);
 
   const effectiveTopics = useMemo(() => {
     return topics
@@ -198,8 +207,18 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
         </button>
       </div>
 
-      {/* Ders Filtreleri + İlerleme Çubuğu */}
-      <div className="rounded-2xl border border-stone-200 bg-white p-4 dark:border-stone-800 dark:bg-clinic-darkSurface">
+      {/* Ders Filtreleri + Özet Arama + İlerleme Çubuğu */}
+      <div className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 dark:border-stone-800 dark:bg-clinic-darkSurface">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-stone-400" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Konu başlığı veya özet içeriğinde ara (ör. Murphy, pankreatit, Whipple)..."
+            className="w-full rounded-xl border border-stone-200 bg-stone-50 py-2 pl-9 pr-3 text-xs focus:border-clinic-teal focus:bg-white focus:outline-none dark:border-stone-700 dark:bg-stone-900"
+          />
+        </div>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap gap-2">
             <button

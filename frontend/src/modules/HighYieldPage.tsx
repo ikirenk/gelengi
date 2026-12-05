@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, Flame, Zap } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, ChevronDown, ChevronRight, Flame, Search, Zap } from 'lucide-react';
 import { apiFetch } from '../api';
 import { MarkdownBlock } from '../components/MarkdownBlock';
 import type { Flashcard, Term } from '../types';
@@ -25,6 +25,7 @@ export const HighYieldPage: React.FC<Props> = ({ activeTerm, onOpenTopic }) => {
   const [topics, setTopics] = useState<HighYieldTopic[]>([]);
   const [flashcards, setFlashcards] = useState<Flashcard[]>([]);
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set());
+  const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
     if (!activeTerm) return;
@@ -51,12 +52,35 @@ export const HighYieldPage: React.FC<Props> = ({ activeTerm, onOpenTopic }) => {
     });
   };
 
-  const allExpanded = topics.length > 0 && expandedIds.size === topics.length;
+  const q = searchQuery.trim().toLowerCase();
+  const visibleTopics = useMemo(() => {
+    if (!q) return topics;
+    return topics.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        t.course_name.toLowerCase().includes(q) ||
+        t.super_summary.toLowerCase().includes(q) ||
+        t.oral_super_summary.toLowerCase().includes(q) ||
+        t.high_yield_traps.toLowerCase().includes(q)
+    );
+  }, [topics, q]);
+
+  const visibleFlashcards = useMemo(() => {
+    if (!q) return flashcards;
+    return flashcards.filter(
+      (c) =>
+        c.front.toLowerCase().includes(q) ||
+        c.back.toLowerCase().includes(q) ||
+        (c.deck_name || '').toLowerCase().includes(q)
+    );
+  }, [flashcards, q]);
+
+  const allExpanded = visibleTopics.length > 0 && visibleTopics.every((t) => expandedIds.has(t.id));
   const toggleAll = () => {
     if (allExpanded) {
       setExpandedIds(new Set());
     } else {
-      setExpandedIds(new Set(topics.map((t) => t.id)));
+      setExpandedIds(new Set(visibleTopics.map((t) => t.id)));
     }
   };
 
@@ -84,14 +108,27 @@ export const HighYieldPage: React.FC<Props> = ({ activeTerm, onOpenTopic }) => {
         )}
       </div>
 
-      {topics.length === 0 && (
+      {topics.length > 0 && (
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-stone-400" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="High-Yield özet ve tuzaklarda ara..."
+            className="w-full rounded-xl border border-stone-200 bg-white py-2 pl-9 pr-3 text-xs focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-clinic-darkSurface"
+          />
+        </div>
+      )}
+
+      {visibleTopics.length === 0 && (
         <div className="rounded-2xl border border-stone-200 bg-white p-5 text-xs text-stone-500 dark:border-stone-800 dark:bg-clinic-darkSurface">
-          Bu dönem veya staj için henüz High-Yield işaretli konu yok.
+          {q ? 'Aramayla eşleşen High-Yield konu bulunamadı.' : 'Bu dönem veya staj için henüz High-Yield işaretli konu yok.'}
         </div>
       )}
 
       <div className="space-y-2">
-        {topics.map((t) => {
+        {visibleTopics.map((t) => {
           const isOpen = expandedIds.has(t.id);
           return (
             <div
@@ -191,11 +228,11 @@ export const HighYieldPage: React.FC<Props> = ({ activeTerm, onOpenTopic }) => {
         })}
       </div>
 
-      {flashcards.length > 0 && (
+      {visibleFlashcards.length > 0 && (
         <section className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
-          <h2 className="mb-3 text-base font-bold">High-Yield Çıkmış Özeti ({flashcards.length} kart)</h2>
+          <h2 className="mb-3 text-base font-bold">High-Yield Çıkmış Özeti ({visibleFlashcards.length} kart)</h2>
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            {flashcards.map((c) => (
+            {visibleFlashcards.map((c) => (
               <div key={c.id} className="rounded-xl border border-stone-200 p-3.5 text-xs dark:border-stone-700">
                 <div className="mb-1 font-semibold text-stone-500">{c.deck_name}</div>
                 <p className="font-semibold text-stone-900 dark:text-stone-100">{c.front}</p>

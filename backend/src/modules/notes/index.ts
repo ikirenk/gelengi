@@ -10,8 +10,67 @@ const createNoteSchema = z.object({
   author_label: z.string().trim().max(40).optional(),
 });
 
+const personalNoteSchema = z.object({
+  text_note: z.string().max(50000).default(''),
+  strokes_json: z.string().max(1500000).default('[]'),
+  canvas_height: z.number().int().min(320).max(12000).default(420),
+});
+
 export function createNotesRouter({ db }: ModuleContext): Router {
   const router = Router();
+
+  router.get('/topics/:id/personal', requireAuth, (req, res) => {
+    const topicId = Number(req.params.id);
+    const topic = db.prepare('SELECT id FROM topics WHERE id = ?').get(topicId);
+    if (!topic) {
+      return res.status(404).json({ error: 'Konu bulunamadı.' });
+    }
+    const row = db
+      .prepare(
+        'SELECT text_note, strokes_json, canvas_height, updated_at FROM user_topic_notes WHERE user_id = ? AND topic_id = ?'
+      )
+      .get(req.user!.id, topicId) as
+      | { text_note: string; strokes_json: string; canvas_height: number; updated_at: string }
+      | undefined;
+    res.json({
+      note: row || { text_note: '', strokes_json: '[]', canvas_height: 420, updated_at: '' },
+    });
+  });
+
+  router.put('/topics/:id/personal', requireAuth, (req, res) => {
+    const topicId = Number(req.params.id);
+    const topic = db.prepare('SELECT id FROM topics WHERE id = ?').get(topicId);
+    if (!topic) {
+      return res.status(404).json({ error: 'Konu bulunamadı.' });
+    }
+    const parsed = personalNoteSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz kişisel not verisi.' });
+    }
+    db.prepare(
+      `
+      INSERT INTO user_topic_notes (user_id, topic_id, text_note, strokes_json, canvas_height, updated_at)
+      VALUES (?, ?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(user_id, topic_id) DO UPDATE SET
+        text_note = excluded.text_note,
+        strokes_json = excluded.strokes_json,
+        canvas_height = excluded.canvas_height,
+        updated_at = datetime('now')
+    `
+    ).run(
+      req.user!.id,
+      topicId,
+      parsed.data.text_note,
+      parsed.data.strokes_json,
+      parsed.data.canvas_height
+    );
+    const saved = db
+      .prepare(
+        'SELECT text_note, strokes_json, canvas_height, updated_at FROM user_topic_notes WHERE user_id = ? AND topic_id = ?'
+      )
+      .get(req.user!.id, topicId);
+    res.json({ note: saved });
+  });
 
   router.get('/topics/:id/extra', (req, res) => {
     const topicId = Number(req.params.id);
