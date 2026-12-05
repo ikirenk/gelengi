@@ -123,10 +123,10 @@ function pointToSegmentDist(
   return Math.hypot(px - (ax + t * abx), py - (ay + t * aby));
 }
 
-function hitTestStroke(s: Stroke, x: number, y: number): boolean {
+function hitTestStroke(s: Stroke, x: number, y: number, customRadius?: number): boolean {
   const pts = s.points;
   if (!pts || pts.length === 0) return false;
-  const radius = Math.max(12, (s.width || 2.5) / 2 + 10);
+  const radius = customRadius ?? Math.max(12, (s.width || 2.5) / 2 + 10);
   if (pts.length === 1) {
     return Math.hypot(x - pts[0].x, y - pts[0].y) <= radius;
   }
@@ -136,6 +136,97 @@ function hitTestStroke(s: Stroke, x: number, y: number): boolean {
     }
   }
   return false;
+}
+
+function densifyPoints(
+  pts: Array<{ x: number; y: number }>,
+  maxStep = 3.5
+): Array<{ x: number; y: number }> {
+  if (pts.length <= 1) return pts;
+  const out: Array<{ x: number; y: number }> = [pts[0]];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const dist = Math.hypot(b.x - a.x, b.y - a.y);
+    const steps = Math.max(1, Math.ceil(dist / maxStep));
+    for (let k = 1; k <= steps; k++) {
+      const t = k / steps;
+      out.push({
+        x: Math.round((a.x + (b.x - a.x) * t) * 10) / 10,
+        y: Math.round((a.y + (b.y - a.y) * t) * 10) / 10,
+      });
+    }
+  }
+  return out;
+}
+
+function splitStrokeAtEraser(
+  s: Stroke,
+  x: number,
+  y: number,
+  radius: number
+): Stroke[] {
+  if (!hitTestStroke(s, x, y, radius)) return [s];
+  if (!s.points || s.points.length <= 1) return [];
+
+  const polylines: Array<Array<{ x: number; y: number }>> = [];
+  if ((s.tool === 'arrow' || s.shape === 'arrow') && s.points.length >= 2) {
+    const p1 = s.points[0];
+    const p2 = s.points[s.points.length - 1];
+    polylines.push([p1, p2]);
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy);
+    if (len >= 4) {
+      const angle = Math.atan2(dy, dx);
+      const headLen = Math.min(len * 0.45, Math.max(10, s.width * 3.8));
+      const spread = 0.45;
+      const h1 = {
+        x: Math.round((p2.x - headLen * Math.cos(angle - spread)) * 10) / 10,
+        y: Math.round((p2.y - headLen * Math.sin(angle - spread)) * 10) / 10,
+      };
+      const h2 = {
+        x: Math.round((p2.x - headLen * Math.cos(angle + spread)) * 10) / 10,
+        y: Math.round((p2.y - headLen * Math.sin(angle + spread)) * 10) / 10,
+      };
+      polylines.push([h1, p2, h2]);
+    }
+  } else {
+    polylines.push(s.points);
+  }
+
+  const baseTool: 'pen' | 'highlighter' = s.tool === 'highlighter' ? 'highlighter' : 'pen';
+  const result: Stroke[] = [];
+
+  for (const poly of polylines) {
+    const dense = densifyPoints(poly, 3.5);
+    let run: Array<{ x: number; y: number }> = [];
+    for (const pt of dense) {
+      if (Math.hypot(pt.x - x, pt.y - y) > radius) {
+        run.push(pt);
+      } else {
+        if (run.length >= 2) {
+          result.push({
+            tool: baseTool,
+            color: s.color,
+            width: s.width,
+            points: run,
+          });
+        }
+        run = [];
+      }
+    }
+    if (run.length >= 2) {
+      result.push({
+        tool: baseTool,
+        color: s.color,
+        width: s.width,
+        points: run,
+      });
+    }
+  }
+
+  return result;
 }
 
 function buildStrokePathD(pts: Array<{ x: number; y: number }>): string {
@@ -413,10 +504,17 @@ export const PersonalScratchpad: React.FC<Props> = ({
   const [highlightColor, setHighlightColor] = useState('#fde047');
   const [highlightWidth, setHighlightWidth] = useState(20);
   const [penOnly, setPenOnly] = useState(true);
+  const [eraserMode, setEraserMode] = useState<'object' | 'normal'>('object');
+  const [eraserSize, setEraserSize] = useState<number>(18);
   const [zoom, setZoom] = useState(1);
   const [canUndo, setCanUndo] = useState(false);
   const [stylusButtonErasing, setStylusButtonErasing] = useState(false);
   const [snapToast, setSnapToast] = useState(false);
+
+  const eraserModeRef = useRef<'object' | 'normal'>('object');
+  const eraserSizeRef = useRef<number>(18);
+  eraserModeRef.current = eraserMode;
+  eraserSizeRef.current = eraserSize;
 
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [loaded, setLoaded] = useState(false);
@@ -810,8 +908,26 @@ export const PersonalScratchpad: React.FC<Props> = ({
 
   const eraseAtPoint = (pt: { x: number; y: number }) => {
     const curr = strokesRef.current;
-    const remaining = curr.filter((s) => !hitTestStroke(s, pt.x, pt.y));
-    if (remaining.length !== curr.length) {
+    let remaining: Stroke[];
+    let changed = false;
+
+    if (eraserModeRef.current === 'normal') {
+      const r = eraserSizeRef.current;
+      const next: Stroke[] = [];
+      for (const s of curr) {
+        const pieces = splitStrokeAtEraser(s, pt.x, pt.y, r);
+        if (pieces.length !== 1 || pieces[0] !== s) {
+          changed = true;
+        }
+        next.push(...pieces);
+      }
+      remaining = next;
+    } else {
+      remaining = curr.filter((s) => !hitTestStroke(s, pt.x, pt.y));
+      changed = remaining.length !== curr.length;
+    }
+
+    if (changed) {
       if (!erasedInGestureRef.current) {
         pushUndoSnapshot(curr);
         erasedInGestureRef.current = true;
@@ -1167,37 +1283,33 @@ export const PersonalScratchpad: React.FC<Props> = ({
       tabKey === 'super' ? 'Hızlı / Süper Özet' : tabKey === 'sozlu' ? 'Sözlü Özeti' : 'Detaylı Özet';
     const headerTitle = topicTitle ? `${topicTitle} — ${tabLabel}` : tabLabel;
 
-    const iframe = document.createElement('iframe');
-    iframe.style.position = 'fixed';
-    iframe.style.right = '0';
-    iframe.style.bottom = '0';
-    iframe.style.width = '0';
-    iframe.style.height = '0';
-    iframe.style.border = '0';
-    document.body.appendChild(iframe);
-
-    const doc = iframe.contentDocument;
-    if (!doc) {
-      document.body.removeChild(iframe);
-      return;
-    }
-
-    doc.open();
-    doc.write(`<!doctype html>
+    const htmlContent = `<!doctype html>
 <html lang="tr">
   <head>
     <meta charset="utf-8" />
+    <base href="${window.location.origin}/" />
     <title>${escapeHtml(headerTitle)} — Gelengi PDF</title>
     ${headStyles}
     <style>
       @page { size: A4; margin: 10mm; }
-      html, body { background: #ffffff !important; color: #1c1917 !important; margin: 0; padding: 0; }
-      .print-wrap { width: ${LOGICAL_WIDTH}px; max-width: 100%; margin: 0 auto; }
+      @media print { .no-print { display: none !important; } }
+      html, body { background: #ffffff !important; color: #1c1917 !important; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+      .print-toolbar { position: sticky; top: 0; z-index: 50; display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 16px; background: #f5f5f4; border-bottom: 1px solid #d6d3d1; }
+      .print-btn { border: 0; border-radius: 8px; padding: 7px 14px; font-size: 12px; font-weight: 700; cursor: pointer; background: #0f6b5e; color: #ffffff; }
+      .close-btn { border: 1px solid #d6d3d1; border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer; background: #ffffff; color: #44403c; }
+      .print-wrap { width: ${LOGICAL_WIDTH}px; max-width: 100%; margin: 12px auto; }
       .sheet-box { position: relative; width: ${LOGICAL_WIDTH}px; min-height: ${exportHeight}px; background: #ffffff; }
       .stroke-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
     </style>
   </head>
   <body>
+    <div class="no-print print-toolbar">
+      <span style="font-size:12px; color:#44403c;">Yazdırma penceresinde hedef olarak <strong>PDF olarak kaydet</strong> seçebilirsin.</span>
+      <div style="display:flex; gap:8px;">
+        <button type="button" class="print-btn" onclick="window.print()">PDF Kaydet / Yazdır</button>
+        <button type="button" class="close-btn" onclick="window.close()">Kapat</button>
+      </div>
+    </div>
     <div class="print-wrap">
       <div style="border-bottom: 1px solid #e7e5e4; padding-bottom: 8px; margin-bottom: 12px; display: flex; justify-content: space-between; font-size: 12px; color: #57534e;">
         <strong style="color:#0F6B5E; font-size: 14px;">${escapeHtml(headerTitle)}</strong>
@@ -1221,21 +1333,70 @@ export const PersonalScratchpad: React.FC<Props> = ({
       }
     </div>
   </body>
-</html>`);
-    doc.close();
+</html>`;
 
-    const triggerPrint = () => {
+    // Birincil yöntem: kullanıcı tıklaması içinde yeni sekme açarak güvenilir PDF diyaloğu
+    const popup = window.open('', '_blank');
+    if (popup) {
+      popup.document.open();
+      popup.document.write(htmlContent);
+      popup.document.close();
+      let didPrint = false;
+      const runPopupPrint = () => {
+        if (didPrint) return;
+        didPrint = true;
+        try {
+          popup.focus();
+          popup.print();
+        } catch {
+          // Kullanıcı üstteki "PDF Kaydet / Yazdır" düğmesini kullanabilir
+        }
+      };
+      popup.addEventListener('load', () => setTimeout(runPopupPrint, 120), { once: true });
+      setTimeout(runPopupPrint, 450);
+      return;
+    }
+
+    // Yedek yöntem (ör. PWA veya açılır pencere engeli durumunda)
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.left = '-9999px';
+    iframe.style.top = '0';
+    iframe.style.width = `${LOGICAL_WIDTH}px`;
+    iframe.style.height = '1000px';
+    iframe.style.opacity = '0';
+    iframe.style.pointerEvents = 'none';
+    iframe.style.border = '0';
+    document.body.appendChild(iframe);
+
+    const cleanupIframe = () => {
+      if (iframe.parentNode) document.body.removeChild(iframe);
+    };
+
+    const doc = iframe.contentDocument;
+    if (!doc) {
+      cleanupIframe();
+      return;
+    }
+
+    let iframePrinted = false;
+    const triggerIframePrint = () => {
+      if (iframePrinted) return;
+      iframePrinted = true;
       try {
+        iframe.contentWindow?.addEventListener('afterprint', cleanupIframe, { once: true });
         iframe.contentWindow?.focus();
         iframe.contentWindow?.print();
       } finally {
-        setTimeout(() => {
-          if (iframe.parentNode) document.body.removeChild(iframe);
-        }, 1500);
+        setTimeout(cleanupIframe, 60000);
       }
     };
 
-    setTimeout(triggerPrint, 120);
+    iframe.addEventListener('load', () => setTimeout(triggerIframePrint, 120), { once: true });
+    doc.open();
+    doc.write(htmlContent);
+    doc.close();
+    setTimeout(triggerIframePrint, 550);
   };
 
   const openShareModal = () => {
@@ -1553,6 +1714,46 @@ export const PersonalScratchpad: React.FC<Props> = ({
             <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-clinic-teal dark:bg-emerald-950/60 dark:text-emerald-300">
               Şekil düzeltildi
             </span>
+          )}
+
+          {(tool === 'eraser' || stylusButtonErasing) && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/70 px-2 py-0.5 dark:border-amber-900 dark:bg-amber-950/30">
+              <button
+                type="button"
+                onClick={() => setEraserMode('object')}
+                title="Dokunulan tüm çizgiyi tek seferde siler"
+                className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                  eraserMode === 'object'
+                    ? 'bg-amber-600 text-white'
+                    : 'text-stone-700 hover:bg-amber-100 dark:text-stone-300 dark:hover:bg-amber-900/40'
+                }`}
+              >
+                Obje Silgisi
+              </button>
+              <button
+                type="button"
+                onClick={() => setEraserMode('normal')}
+                title="Yalnızca silgi ucunun değdiği kısmı siler"
+                className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                  eraserMode === 'normal'
+                    ? 'bg-amber-600 text-white'
+                    : 'text-stone-700 hover:bg-amber-100 dark:text-stone-300 dark:hover:bg-amber-900/40'
+                }`}
+              >
+                Normal Silgi
+              </button>
+              {eraserMode === 'normal' && (
+                <select
+                  value={eraserSize}
+                  onChange={(e) => setEraserSize(Number(e.target.value))}
+                  className="rounded border border-amber-300 bg-white px-1.5 py-0.5 text-[11px] dark:border-amber-800 dark:bg-stone-900"
+                >
+                  <option value={10}>Küçük (10px)</option>
+                  <option value={18}>Orta (18px)</option>
+                  <option value={30}>Büyük (30px)</option>
+                </select>
+              )}
+            </div>
           )}
 
           {(tool === 'pen' || tool === 'highlighter' || tool === 'arrow') && (
