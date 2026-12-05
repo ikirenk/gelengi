@@ -199,3 +199,14 @@ export interface FeatureRequest {
   votes_count: number;
   created_at: string;
 }
+
+export interface SharedTopicNote {
+  user_id: number;
+  username: string;
+  text_note: string;
+  strokes_json: string;
+  canvas_height: number;
+  share_title: string;
+  shared_at: string;
+  updated_at: string;
+}

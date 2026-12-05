@@ -307,13 +307,15 @@ export const WelcomeModal: React.FC<Props> = ({
                 Bu cihaz oturumu hatırlar; sonraki açılışlarda yeniden giriş gerekmez.
               </p>
 
-              <button
-                type="button"
-                onClick={handleContinueAnon}
-                className="mt-3 w-full rounded-xl border border-stone-300 bg-white py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
-              >
-                Kayıtsız / Anonim Devam Et
-              </button>
+              {!inviteOnly && (
+                <button
+                  type="button"
+                  onClick={handleContinueAnon}
+                  className="mt-3 w-full rounded-xl border border-stone-300 bg-white py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
+                >
+                  Kayıtsız / Anonim Devam Et
+                </button>
+              )}
             </div>
           ) : (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200">

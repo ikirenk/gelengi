@@ -10,16 +10,21 @@ import {
   LogOut,
   Mic,
   Moon,
+  Search,
   Shield,
   ShieldAlert,
   Smartphone,
+  Stethoscope,
   Sun,
 } from 'lucide-react';
 import { apiFetch, setStoredToken } from './api';
 import { AuthModal } from './components/AuthModal';
 import { AccountModal } from './components/AccountModal';
+import { ClinicalToolsModal } from './components/ClinicalToolsModal';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { InstallPrompt } from './components/InstallPrompt';
 import { LegalNoticeModal } from './components/LegalNoticeModal';
+import { PomodoroWidget } from './components/PomodoroWidget';
 import { QrReminderBar } from './components/QrReminderBar';
 import {
   ONBOARDED_KEY,
@@ -50,7 +55,14 @@ export function App() {
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [welcomeFocus, setWelcomeFocus] = useState<'auth' | 'install'>('auth');
   const [legalTab, setLegalTab] = useState<'kvkk' | 'disclaimer' | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [clinicalOpen, setClinicalOpen] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
+  const [testMode, setTestMode] = useState(false);
+  const [gateUser, setGateUser] = useState('');
+  const [gatePass, setGatePass] = useState('');
+  const [gateError, setGateError] = useState('');
+  const [gateBusy, setGateBusy] = useState(false);
   const [deferredInstallPrompt, setDeferredInstallPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
   const [dark, setDark] = useState(() => localStorage.getItem('gelengi_theme') === 'dark');
@@ -69,31 +81,61 @@ export function App() {
     return () => window.removeEventListener('beforeinstallprompt', onBeforeInstall);
   }, []);
 
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, []);
+
   const loadTerms = async () => {
     const d = await apiFetch<{ terms: Term[] }>('/api/curriculum/terms');
     setTerms(d.terms);
   };
 
+  const checkRegistrationStatus = async (): Promise<boolean> => {
+    try {
+      const d = await apiFetch<{ invite_only: boolean }>('/api/auth/registration-status');
+      const active = Boolean(d.invite_only);
+      setTestMode(active);
+      return active;
+    } catch {
+      return false;
+    }
+  };
+
   useEffect(() => {
-    loadTerms().catch(() => undefined);
-    apiFetch<{ user: User | null; token?: string }>('/api/auth/me')
-      .then((res) => {
-        setUser(res.user);
-        if (res.user && res.token) {
-          setStoredToken(res.token);
+    Promise.all([
+      checkRegistrationStatus(),
+      apiFetch<{ user: User | null; token?: string }>('/api/auth/me')
+        .then((res) => {
+          setUser(res.user);
+          if (res.user && res.token) {
+            setStoredToken(res.token);
+          }
+          return res.user;
+        })
+        .catch(() => null),
+    ])
+      .then(([inviteOnlyActive, loggedUser]) => {
+        if (loggedUser || !inviteOnlyActive) {
+          loadTerms().catch(() => undefined);
         }
       })
-      .catch(() => undefined)
       .finally(() => setAuthChecked(true));
   }, []);
 
   useEffect(() => {
     if (!authChecked) return;
-    if (!user && localStorage.getItem(ONBOARDED_KEY) !== '1') {
+    if (!user && !testMode && localStorage.getItem(ONBOARDED_KEY) !== '1') {
       setWelcomeFocus('auth');
       setWelcomeOpen(true);
     }
-  }, [authChecked, user]);
+  }, [authChecked, user, testMode]);
 
   const activeTermId =
     (user?.selected_term_id && terms.some((t) => t.id === user.selected_term_id)
@@ -136,6 +178,27 @@ export function App() {
     setStoredToken(null);
     setUser(null);
     setActiveTopicId(null);
+    checkRegistrationStatus().catch(() => undefined);
+  };
+
+  const submitGateLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGateError('');
+    setGateBusy(true);
+    try {
+      const data = await apiFetch<{ user: User; token: string }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username: gateUser, password: gatePass }),
+      });
+      setStoredToken(data.token);
+      setUser(data.user);
+      setGatePass('');
+      loadTerms().catch(() => undefined);
+    } catch (err) {
+      setGateError(err instanceof Error ? err.message : 'Giriş yapılamadı.');
+    } finally {
+      setGateBusy(false);
+    }
   };
 
   const openTopic = (topicId: number) => {
@@ -160,6 +223,96 @@ export function App() {
     ...(user?.isAdmin ? [{ id: 'admin' as NavTab, label: 'Admin', icon: ShieldAlert }] : []),
   ];
 
+  if (authChecked && testMode && !user) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-clinic-bg px-4 py-8 text-stone-900 dark:bg-clinic-darkBg dark:text-stone-100">
+        <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 shadow-xl dark:border-stone-800 dark:bg-clinic-darkSurface">
+          <div className="mb-4 flex items-center gap-3">
+            <img src="/logo.svg" alt="Gelengi" className="h-9 w-9" />
+            <div>
+              <h1 className="text-lg font-bold tracking-tight text-clinic-teal dark:text-emerald-400">
+                Gelengi — Test Modu
+              </h1>
+              <p className="text-xs text-stone-500 dark:text-stone-400">
+                Anonim erişim kapalıdır; yalnızca kayıtlı hesaplar giriş yapabilir.
+              </p>
+            </div>
+          </div>
+
+          <form onSubmit={submitGateLogin} className="space-y-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700 dark:text-stone-300">
+                Kullanıcı Adı
+              </label>
+              <input
+                type="text"
+                required
+                minLength={3}
+                maxLength={32}
+                value={gateUser}
+                onChange={(e) => setGateUser(e.target.value)}
+                placeholder="kullanici_adi"
+                className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-900"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-700 dark:text-stone-300">
+                Şifre
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={gatePass}
+                onChange={(e) => setGatePass(e.target.value)}
+                placeholder="Şifreniz"
+                className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-900"
+              />
+            </div>
+
+            {gateError && (
+              <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">
+                {gateError}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={gateBusy}
+              className="w-full rounded-xl bg-clinic-teal px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
+            >
+              {gateBusy ? 'Giriş Yapılıyor...' : 'Giriş Yap'}
+            </button>
+          </form>
+
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-stone-200 pt-3 text-[11px] text-stone-500 dark:border-stone-800 dark:text-stone-400">
+            <button
+              type="button"
+              onClick={() => setLegalTab('kvkk')}
+              className="font-semibold text-clinic-teal hover:underline"
+            >
+              KVKK Aydınlatma Metni
+            </button>
+            <button
+              type="button"
+              onClick={() => setLegalTab('disclaimer')}
+              className="font-semibold text-clinic-amber hover:underline"
+            >
+              Sorumluluk Reddi
+            </button>
+          </div>
+        </div>
+
+        <LegalNoticeModal
+          open={legalTab !== null}
+          onClose={() => setLegalTab(null)}
+          initialTab={legalTab || 'kvkk'}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-clinic-bg text-stone-900 dark:bg-clinic-darkBg dark:text-stone-100">
       {/* Üst Çubuk */}
@@ -179,7 +332,29 @@ export function App() {
             </div>
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              title="Hızlı Arama (Ctrl+K)"
+              className="inline-flex items-center gap-1 rounded-xl border border-stone-200 px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:border-clinic-teal hover:bg-stone-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+            >
+              <Search className="h-3.5 w-3.5 text-clinic-teal" />
+              <span className="hidden md:inline">Ara</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setClinicalOpen(true)}
+              title="Klinik Cep Referansı & Hesaplayıcılar"
+              className="inline-flex items-center gap-1 rounded-xl border border-stone-200 px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:border-clinic-teal hover:bg-stone-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+            >
+              <Stethoscope className="h-3.5 w-3.5 text-clinic-amber" />
+              <span className="hidden xl:inline">Klinik Araçlar</span>
+            </button>
+
+            <PomodoroWidget user={user} />
+
             <button
               type="button"
               onClick={() => {
@@ -258,6 +433,14 @@ export function App() {
                 </button>
               );
             })}
+            <button
+              type="button"
+              onClick={() => setClinicalOpen(true)}
+              className="flex w-full items-center gap-2.5 rounded-xl border border-dashed border-stone-200 px-3 py-2 text-xs font-semibold text-stone-700 hover:border-clinic-teal hover:bg-stone-50 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-800"
+            >
+              <Stethoscope className="h-4 w-4 text-clinic-amber" />
+              Klinik Hesaplayıcılar
+            </button>
           </nav>
         </aside>
 
@@ -350,6 +533,7 @@ export function App() {
         onAuthenticated={(u) => {
           setUser(u);
           setActiveTopicId(null);
+          loadTerms().catch(() => undefined);
         }}
       />
 
@@ -373,6 +557,7 @@ export function App() {
         onAuthenticated={(u) => {
           setUser(u);
           setActiveTopicId(null);
+          loadTerms().catch(() => undefined);
         }}
         deferredPrompt={deferredInstallPrompt}
         onInstallAccepted={() => setDeferredInstallPrompt(null)}
@@ -384,6 +569,16 @@ export function App() {
         onClose={() => setLegalTab(null)}
         initialTab={legalTab || 'kvkk'}
       />
+
+      <GlobalSearchModal
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        activeTermId={activeTermId}
+        onOpenTopic={openTopic}
+        onNavigate={selectTab}
+      />
+
+      <ClinicalToolsModal open={clinicalOpen} onClose={() => setClinicalOpen(false)} />
     </div>
   );
 }

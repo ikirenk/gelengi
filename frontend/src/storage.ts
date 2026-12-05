@@ -1,4 +1,4 @@
-import type { TopicStatus, User } from './types';
+import type { TopicDetail, TopicStatus, User } from './types';
 
 const ANON_PROGRESS_KEY = 'gelengi_anon_topic_progress';
 const ANON_SM2_KEY = 'gelengi_anon_sm2';
@@ -145,4 +145,108 @@ export function markQrCheckedInToday(topicId: number): void {
   } catch {
     // ignore storage errors
   }
+}
+
+export interface AnonBookmarks {
+  topic: number[];
+  flashcard: number[];
+  oral: number[];
+}
+
+const ANON_BOOKMARKS_KEY = 'gelengi_anon_bookmarks';
+
+export function getAnonBookmarks(): AnonBookmarks {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ANON_BOOKMARKS_KEY) || '{}') as Partial<AnonBookmarks>;
+    return {
+      topic: Array.isArray(raw.topic) ? raw.topic : [],
+      flashcard: Array.isArray(raw.flashcard) ? raw.flashcard : [],
+      oral: Array.isArray(raw.oral) ? raw.oral : [],
+    };
+  } catch {
+    return { topic: [], flashcard: [], oral: [] };
+  }
+}
+
+export function toggleAnonBookmark(type: 'topic' | 'flashcard' | 'oral', id: number): boolean {
+  const curr = getAnonBookmarks();
+  const list = curr[type];
+  const exists = list.includes(id);
+  curr[type] = exists ? list.filter((x) => x !== id) : [id, ...list];
+  localStorage.setItem(ANON_BOOKMARKS_KEY, JSON.stringify(curr));
+  return !exists;
+}
+
+export interface AnonActivityEntry {
+  cards_reviewed: number;
+  oral_reviewed: number;
+  study_minutes: number;
+}
+
+const ANON_ACTIVITY_KEY = 'gelengi_anon_activity';
+
+export function getAnonActivityMap(): Record<string, AnonActivityEntry> {
+  try {
+    return JSON.parse(localStorage.getItem(ANON_ACTIVITY_KEY) || '{}') as Record<
+      string,
+      AnonActivityEntry
+    >;
+  } catch {
+    return {};
+  }
+}
+
+export function recordAnonActivity(kind: 'card' | 'oral' | 'minutes', amount = 1): void {
+  try {
+    const map = getAnonActivityMap();
+    const key = todayDateKey();
+    const curr = map[key] || { cards_reviewed: 0, oral_reviewed: 0, study_minutes: 0 };
+    if (kind === 'card') curr.cards_reviewed += amount;
+    else if (kind === 'oral') curr.oral_reviewed += amount;
+    else curr.study_minutes += amount;
+    map[key] = curr;
+    localStorage.setItem(ANON_ACTIVITY_KEY, JSON.stringify(map));
+    window.dispatchEvent(new Event('gelengi:activity-changed'));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export interface OfflinePack {
+  term: { id: number; name: string; kind: 'donem' | 'staj' };
+  courses: Array<{ id: number; name: string }>;
+  topics: TopicDetail[];
+  generated_at: string;
+}
+
+const OFFLINE_PACK_PREFIX = 'gelengi_offline_pack_';
+
+export function saveOfflinePack(termId: number, pack: OfflinePack): void {
+  localStorage.setItem(`${OFFLINE_PACK_PREFIX}${termId}`, JSON.stringify(pack));
+}
+
+export function getOfflinePack(termId: number): OfflinePack | null {
+  try {
+    const raw = localStorage.getItem(`${OFFLINE_PACK_PREFIX}${termId}`);
+    return raw ? (JSON.parse(raw) as OfflinePack) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getOfflineTopic(topicId: number): TopicDetail | null {
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(OFFLINE_PACK_PREFIX)) continue;
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const pack = JSON.parse(raw) as OfflinePack;
+      const hit = pack.topics?.find((t) => t.id === topicId);
+      if (hit) return hit;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }

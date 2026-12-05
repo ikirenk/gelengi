@@ -210,13 +210,15 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
               {mode === 'login' ? 'Hesabım yok, oluştur' : 'Zaten hesabım var'}
             </button>
           )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-stone-500 hover:text-stone-800 dark:hover:text-stone-200"
-          >
-            Anonim devam et
-          </button>
+          {!inviteOnly && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-stone-500 hover:text-stone-800 dark:hover:text-stone-200"
+            >
+              Anonim devam et
+            </button>
+          )}
         </div>
       </div>
       <LegalNoticeModal open={legalOpen} onClose={() => setLegalOpen(false)} initialTab="kvkk" />

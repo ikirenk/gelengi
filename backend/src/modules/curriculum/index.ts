@@ -169,6 +169,115 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
     res.json({ term, courses, topics });
   });
 
+  router.get('/search', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const termId = req.query.termId ? Number(req.query.termId) : null;
+    if (q.length < 2) {
+      return res.json({ topics: [], flashcards: [], oral_questions: [], extra_notes: [] });
+    }
+    const pat = `%${q}%`;
+    const hasTerm = termId && !Number.isNaN(termId);
+
+    const topics = db
+      .prepare(
+        `
+        SELECT t.id, t.title, c.name AS course_name, tm.name AS term_name, t.week_number
+        FROM topics t
+        JOIN courses c ON c.id = t.course_id
+        JOIN terms tm ON tm.id = c.term_id
+        WHERE (t.title LIKE ? OR t.summary LIKE ? OR t.super_summary LIKE ? OR t.oral_summary LIKE ? OR t.oral_super_summary LIKE ?)
+        ${hasTerm ? 'AND c.term_id = ?' : ''}
+        ORDER BY t.is_high_yield DESC, t.id ASC
+        LIMIT 8
+      `
+      )
+      .all(...(hasTerm ? [pat, pat, pat, pat, pat, termId] : [pat, pat, pat, pat, pat]));
+
+    const flashcards = db
+      .prepare(
+        `
+        SELECT f.id, f.front, f.back, f.topic_id, d.name AS deck_name, d.term_id
+        FROM flashcards f
+        JOIN decks d ON d.id = f.deck_id
+        WHERE (f.front LIKE ? OR f.back LIKE ? OR f.explanation LIKE ?)
+        ${hasTerm ? 'AND d.term_id = ?' : ''}
+        ORDER BY f.is_high_yield DESC, f.id ASC
+        LIMIT 8
+      `
+      )
+      .all(...(hasTerm ? [pat, pat, pat, termId] : [pat, pat, pat]));
+
+    const oral_questions = db
+      .prepare(
+        `
+        SELECT oq.id, oq.prompt, oq.model_answer, oq.topic_id, oq.examiner_surname, c.name AS course_name
+        FROM oral_questions oq
+        LEFT JOIN courses c ON c.id = oq.course_id
+        WHERE (oq.prompt LIKE ? OR oq.model_answer LIKE ? OR oq.examiner_surname LIKE ?)
+        ${hasTerm ? 'AND oq.term_id = ?' : ''}
+        ORDER BY oq.is_high_yield DESC, oq.id ASC
+        LIMIT 8
+      `
+      )
+      .all(...(hasTerm ? [pat, pat, pat, termId] : [pat, pat, pat]));
+
+    const extra_notes = db
+      .prepare(
+        `
+        SELECT e.id, e.topic_id, e.category, e.content, e.author_label, t.title AS topic_title
+        FROM extra_notes e
+        JOIN topics t ON t.id = e.topic_id
+        JOIN courses c ON c.id = t.course_id
+        WHERE e.content LIKE ?
+        ${hasTerm ? 'AND c.term_id = ?' : ''}
+        ORDER BY e.upvotes DESC, e.id DESC
+        LIMIT 8
+      `
+      )
+      .all(...(hasTerm ? [pat, termId] : [pat]));
+
+    res.json({ topics, flashcards, oral_questions, extra_notes });
+  });
+
+  router.get('/terms/:termId/offline-pack', (req, res) => {
+    const termId = Number(req.params.termId);
+    const term = db
+      .prepare('SELECT id, code, name, kind, sort_order, exam_start_date, exam_end_date FROM terms WHERE id = ?')
+      .get(termId);
+    if (!term) {
+      return res.status(404).json({ error: 'Dönem veya staj bulunamadı.' });
+    }
+    const courses = db
+      .prepare('SELECT id, term_id, name, color, sort_order FROM courses WHERE term_id = ? ORDER BY sort_order ASC, id ASC')
+      .all(termId);
+    const topics = db
+      .prepare(
+        `
+        SELECT
+          t.*,
+          c.name AS course_name,
+          c.color AS course_color,
+          c.term_id AS term_id,
+          tm.name AS term_name,
+          tm.kind AS term_kind,
+          'not_started' AS progress_status
+        FROM topics t
+        JOIN courses c ON c.id = t.course_id
+        JOIN terms tm ON tm.id = c.term_id
+        WHERE c.term_id = ?
+        ORDER BY t.week_number ASC, t.day_of_week ASC, t.start_time ASC, t.schedule_order ASC, t.id ASC
+      `
+      )
+      .all(termId);
+
+    res.json({
+      term,
+      courses,
+      topics,
+      generated_at: new Date().toISOString(),
+    });
+  });
+
   router.post('/terms/:termId/import-csv', requireAuth, (req, res) => {
     const termId = Number(req.params.termId);
     const term = db.prepare('SELECT id, name FROM terms WHERE id = ?').get(termId) as

@@ -14,12 +14,23 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Star,
   Timer,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { ContentDisclaimerBox } from '../components/LegalNoticeModal';
 import { MarkdownBlock } from '../components/MarkdownBlock';
-import { getAnonOralSm2Map, getAnonTopicProgress, setAnonOralSm2State } from '../storage';
+import {
+  getAnonBookmarks,
+  getAnonOralSm2Map,
+  getAnonTopicProgress,
+  recordAnonActivity,
+  setAnonOralSm2State,
+  toggleAnonBookmark,
+} from '../storage';
 import type { Course, OralQuestion, Term, TopicDetail, TopicListItem, User } from '../types';
 
 interface Props {
@@ -70,6 +81,12 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
   const [sm2Index, setSm2Index] = useState(0);
   const [sm2ShowAnswer, setSm2ShowAnswer] = useState(false);
   const [sm2Notice, setSm2Notice] = useState('');
+  const [bookmarkedIds, setBookmarkedIds] = useState<Set<number>>(new Set());
+
+  // Yerel Tarayıcı Seslendirme (Türkçe TTS, 1x–3x)
+  const [ttsRate, setTtsRate] = useState<number>(1);
+  const [autoRead, setAutoRead] = useState<boolean>(false);
+  const [speaking, setSpeaking] = useState<boolean>(false);
 
   // Sınav Simülasyonu durumu
   const [inSession, setInSession] = useState(false);
@@ -228,6 +245,107 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
     return () => clearInterval(t);
   }, [inSession, secondsLeft]);
 
+  useEffect(() => {
+    if (user) {
+      apiFetch<{ ids: { oral: number[] } }>('/api/notes/bookmarks')
+        .then((res) => setBookmarkedIds(new Set(res.ids.oral)))
+        .catch(() => undefined);
+    } else {
+      setBookmarkedIds(new Set(getAnonBookmarks().oral));
+    }
+  }, [user?.id]);
+
+  const stopSpeaking = () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeaking(false);
+  };
+
+  const speakText = (text: string) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      setSm2Notice('Bu tarayıcı yerel seslendirmeyi desteklemiyor.');
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = 'tr-TR';
+    utter.rate = ttsRate;
+    const voices = window.speechSynthesis.getVoices();
+    const trVoice = voices.find((v) => v.lang.toLowerCase().startsWith('tr'));
+    if (trVoice) utter.voice = trVoice;
+    utter.onstart = () => setSpeaking(true);
+    utter.onend = () => setSpeaking(false);
+    utter.onerror = () => setSpeaking(false);
+    window.speechSynthesis.speak(utter);
+  };
+
+  useEffect(() => {
+    return () => stopSpeaking();
+  }, []);
+
+  useEffect(() => {
+    if (!autoRead) return;
+    const targetQ =
+      mode === 'sm2' ? sm2Queue[sm2Index] : mode === 'sim' && inSession ? questions[qIndex] : null;
+    if (targetQ) {
+      const full = targetQ.follow_up
+        ? `${targetQ.prompt}. Ek soru: ${targetQ.follow_up}`
+        : targetQ.prompt;
+      speakText(full);
+    }
+  }, [autoRead, mode, sm2Index, sm2Queue, qIndex, inSession, ttsRate]);
+
+  useEffect(() => {
+    if (mode !== 'sm2' || sm2Queue.length === 0 || modalMode !== null) return;
+    const current = sm2Queue[sm2Index];
+    if (!current) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (!sm2ShowAnswer) setSm2ShowAnswer(true);
+      } else if (e.key === 'Escape') {
+        stopSpeaking();
+        setSm2Queue([]);
+        loadOralStats().catch(() => undefined);
+      } else if (sm2ShowAnswer && ['1', '2', '3', '4'].includes(e.key)) {
+        e.preventDefault();
+        rateSm2Question(current, Number(e.key) as 1 | 2 | 3 | 4).catch(() => undefined);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mode, sm2Queue, sm2Index, sm2ShowAnswer, modalMode]);
+
+  const toggleOralStar = async (questionId: number) => {
+    if (user) {
+      try {
+        const res = await apiFetch<{ bookmarked: boolean }>('/api/notes/bookmarks/toggle', {
+          method: 'POST',
+          body: JSON.stringify({ item_type: 'oral', item_id: questionId }),
+        });
+        setBookmarkedIds((prev) => {
+          const next = new Set(prev);
+          if (res.bookmarked) next.add(questionId);
+          else next.delete(questionId);
+          return next;
+        });
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const nowStarred = toggleAnonBookmark('oral', questionId);
+    setBookmarkedIds((prev) => {
+      const next = new Set(prev);
+      if (nowStarred) next.add(questionId);
+      else next.delete(questionId);
+      return next;
+    });
+  };
+
   if (!activeTerm || activeTerm.kind !== 'staj') {
     return (
       <div className="rounded-2xl border border-stone-200 bg-white p-6 text-sm dark:border-stone-800 dark:bg-clinic-darkSurface">
@@ -236,12 +354,15 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
     );
   }
 
-  const startSm2Study = async (includeAll: boolean) => {
+  const startSm2Study = async (includeAll: boolean, difficultOnly = false) => {
     setSm2Notice('');
     const params = new URLSearchParams({ term_id: String(activeTerm.id) });
     if (courseFilter !== 'all') params.set('course_id', courseFilter);
     if (examinerFilter !== 'all') params.set('examiner', examinerFilter);
-    if (onlyStudied) {
+    if (difficultOnly && user) {
+      params.set('difficultOnly', 'true');
+    }
+    if (onlyStudied && !difficultOnly) {
       if (user) {
         params.set('studiedOnly', 'true');
       } else {
@@ -255,18 +376,28 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
         params.set('topicIds', completedIds.join(','));
       }
     }
-    if (includeAll) params.set('includeAll', 'true');
+    if (includeAll || difficultOnly) params.set('includeAll', 'true');
 
     const res = await apiFetch<{ questions: OralQuestion[] }>(`/api/oral/study?${params.toString()}`);
     let list = res.questions;
-    if (!user && !includeAll) {
+    if (!user && difficultOnly) {
+      const anonMap = getAnonOralSm2Map();
+      list = list.filter((q) => {
+        const s = anonMap[q.id];
+        return Boolean(s && (s.ease_factor < 2.1 || s.interval_days <= 1));
+      });
+    } else if (!user && !includeAll) {
       const anonMap = getAnonOralSm2Map();
       const nowIso = new Date().toISOString();
       list = list.filter((q) => !anonMap[q.id]?.due_at || anonMap[q.id].due_at <= nowIso);
     }
 
     if (list.length === 0) {
-      setSm2Notice('Şu an tekrarı gelmiş sözlü sorusu yok. İstersen tüm soruları karışık çalışabilirsin.');
+      setSm2Notice(
+        difficultOnly
+          ? 'Zorlandığın (Tekrar / Zor) sözlü sorusu bulunmuyor.'
+          : 'Şu an tekrarı gelmiş sözlü sorusu yok. İstersen tüm soruları karışık çalışabilirsin.'
+      );
       return;
     }
 
@@ -298,7 +429,9 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
 
     if (!user) {
       setAnonOralSm2State(q.id, res.review);
+      recordAnonActivity('oral', 1);
     }
+    stopSpeaking();
     loadOralStats().catch(() => undefined);
 
     setSm2ShowAnswer(false);
@@ -604,6 +737,14 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
               >
                 Tümünü Karışık Çalış
               </button>
+              <button
+                type="button"
+                onClick={() => startSm2Study(true, true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-200"
+              >
+                <Flame className="h-3.5 w-3.5" />
+                Zorlandıklarım
+              </button>
             </div>
           ) : (
             <button
@@ -628,19 +769,93 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
       {/* SM-2 Kart Ekranı */}
       {mode === 'sm2' && currentSm2 && (
         <div className="mx-auto max-w-2xl space-y-4">
-          <div className="flex items-center justify-between text-xs text-stone-500">
-            <span>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-stone-200 bg-white px-4 py-2.5 text-xs shadow-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <span className="font-semibold text-stone-700 dark:text-stone-200">
               Soru {sm2Index + 1} / {sm2Queue.length} — {currentSm2.course_name || currentSm2.term_name}
               {currentSm2.topic_title ? ` / ${currentSm2.topic_title}` : ''}
             </span>
             <button
               type="button"
-              onClick={() => setSm2Queue([])}
-              className="font-semibold text-stone-700 hover:underline dark:text-stone-300"
+              onClick={() => {
+                stopSpeaking();
+                setSm2Queue([]);
+                loadOralStats().catch(() => undefined);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200"
             >
+              <X className="h-3.5 w-3.5" />
               Oturumu Bitir
             </button>
           </div>
+
+          {/* Yerel Türkçe Seslendirme (TTS 1x–3x) Çubuğu */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900/50">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (speaking) stopSpeaking();
+                  else
+                    speakText(
+                      currentSm2.follow_up
+                        ? `${currentSm2.prompt}. Ek soru: ${currentSm2.follow_up}`
+                        : currentSm2.prompt
+                    );
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-clinic-teal px-2.5 py-1 font-semibold text-white hover:bg-emerald-800"
+              >
+                {speaking ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                {speaking ? 'Sustur' : 'Soruyu Sesli Oku'}
+              </button>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={autoRead}
+                  onChange={(e) => setAutoRead(e.target.checked)}
+                  className="accent-clinic-teal"
+                />
+                <span>Otomatik Oku</span>
+              </label>
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] text-stone-500">Hız:</span>
+              {[1, 1.5, 2, 2.5, 3].map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => setTtsRate(r)}
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                    ttsRate === r
+                      ? 'bg-clinic-teal text-white'
+                      : 'border border-stone-200 bg-white text-stone-700 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-300'
+                  }`}
+                >
+                  {r}x
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {oralStats && oralStats.total > 0 && (
+            <div className="grid grid-cols-4 gap-2 text-center text-[11px]">
+              <div className="rounded-xl bg-sky-50 px-2 py-1.5 dark:bg-sky-950/40">
+                <div className="text-sky-700 dark:text-sky-300">Yeni</div>
+                <div className="font-extrabold text-sky-900 dark:text-sky-100">{oralStats.new_count}</div>
+              </div>
+              <div className="rounded-xl bg-amber-50 px-2 py-1.5 dark:bg-amber-950/40">
+                <div className="text-amber-700 dark:text-amber-300">Genç (&lt;21g)</div>
+                <div className="font-extrabold text-amber-900 dark:text-amber-100">{oralStats.young_count}</div>
+              </div>
+              <div className="rounded-xl bg-emerald-50 px-2 py-1.5 dark:bg-emerald-950/40">
+                <div className="text-emerald-700 dark:text-emerald-300">Olgun (≥21g)</div>
+                <div className="font-extrabold text-emerald-900 dark:text-emerald-100">{oralStats.mature_count}</div>
+              </div>
+              <div className="rounded-xl bg-stone-100 px-2 py-1.5 dark:bg-stone-800">
+                <div className="text-stone-600 dark:text-stone-400">Bugün Tekrar</div>
+                <div className="font-extrabold text-stone-900 dark:text-stone-100">{oralStats.due_reviews}</div>
+              </div>
+            </div>
+          )}
 
           <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-sm dark:border-stone-800 dark:bg-clinic-darkSurface">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -664,14 +879,28 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
                   </button>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => openEditModal(currentSm2)}
-                className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 font-semibold hover:bg-stone-50 dark:border-stone-700"
-              >
-                <Edit3 className="h-3 w-3" />
-                Düzenle Öner
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => toggleOralStar(currentSm2.id)}
+                  title={bookmarkedIds.has(currentSm2.id) ? 'Favorilerden çıkar' : 'Favorilere ekle'}
+                  className={`rounded-lg border p-1 transition ${
+                    bookmarkedIds.has(currentSm2.id)
+                      ? 'border-amber-300 bg-amber-50 text-amber-500 dark:border-amber-800 dark:bg-amber-950/40'
+                      : 'border-stone-200 text-stone-400 hover:text-amber-500 dark:border-stone-700'
+                  }`}
+                >
+                  <Star className="h-3.5 w-3.5" fill={bookmarkedIds.has(currentSm2.id) ? 'currentColor' : 'none'} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openEditModal(currentSm2)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 font-semibold hover:bg-stone-50 dark:border-stone-700"
+                >
+                  <Edit3 className="h-3 w-3" />
+                  Düzenle Öner
+                </button>
+              </div>
             </div>
 
             <h2 className="text-base font-bold leading-snug">{currentSm2.prompt}</h2>
@@ -743,6 +972,9 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
                     </div>
                   );
                 })()}
+                <div className="text-center text-[11px] text-stone-400">
+                  Kısayol: Space Cevabı Göster · 1-4 Puanla · Esc Oturumu Bitir
+                </div>
               </div>
             )}
           </div>
@@ -804,6 +1036,53 @@ export const OralSimulatorPage: React.FC<Props> = ({ user, activeTerm, onOpenTop
                 <Edit3 className="h-3 w-3" />
                 Soruyu Düzenle Öner
               </button>
+            </div>
+          </div>
+
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900/50">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (speaking) stopSpeaking();
+                  else
+                    speakText(
+                      currentQ.follow_up
+                        ? `${currentQ.prompt}. Takip sorusu: ${currentQ.follow_up}`
+                        : currentQ.prompt
+                    );
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-clinic-teal px-2.5 py-1 font-semibold text-white hover:bg-emerald-800"
+              >
+                {speaking ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                {speaking ? 'Sustur' : 'Sesli Oku'}
+              </button>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={autoRead}
+                  onChange={(e) => setAutoRead(e.target.checked)}
+                  className="accent-clinic-teal"
+                />
+                <span>Otomatik Oku</span>
+              </label>
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] text-stone-500">Hız:</span>
+              {[1, 1.5, 2, 2.5, 3].map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => setTtsRate(r)}
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                    ttsRate === r
+                      ? 'bg-clinic-teal text-white'
+                      : 'border border-stone-200 bg-white text-stone-700 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-300'
+                  }`}
+                >
+                  {r}x
+                </button>
+              ))}
             </div>
           </div>
 

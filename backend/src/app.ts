@@ -77,6 +77,22 @@ export function createApp(config: AppConfig, customDb?: Database.Database): AppI
     });
   });
 
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/health' || req.path.startsWith('/auth/')) {
+      return next();
+    }
+    const setting = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'test_mode_invite_only'")
+      .get() as { value: string } | undefined;
+    if (setting?.value === '1' && !req.user) {
+      return res.status(401).json({
+        error: 'Test modu aktif: Uygulamayı kullanmak için hesabınızla giriş yapmalısınız.',
+        test_mode: true,
+      });
+    }
+    return next();
+  });
+
   mountModules(app, { db, config });
 
   // Production modunda derlenmiş frontend/dist statik dosyalarını servis et

@@ -3,13 +3,18 @@ import {
   ArrowLeft,
   CheckCircle2,
   Edit3,
+  Eye,
   FileAudio,
   Flame,
   MessageSquarePlus,
   Pin,
+  Share2,
   Sparkles,
+  Star,
   ThumbsUp,
   Upload,
+  WifiOff,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { CardOriginBadge } from '../components/CardOriginBadge';
@@ -18,10 +23,21 @@ import { MarkdownBlock } from '../components/MarkdownBlock';
 import { PersonalScratchpad } from '../components/PersonalScratchpad';
 import {
   canUserModerateTerm,
+  getAnonBookmarks,
   getAnonTopicProgress,
+  getOfflineTopic,
   setAnonTopicProgress,
+  toggleAnonBookmark,
 } from '../storage';
-import type { AudioRecording, ExtraNote, Flashcard, TopicDetail, TopicStatus, User } from '../types';
+import type {
+  AudioRecording,
+  ExtraNote,
+  Flashcard,
+  SharedTopicNote,
+  TopicDetail,
+  TopicStatus,
+  User,
+} from '../types';
 
 interface Props {
   topicId: number;
@@ -42,9 +58,14 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
   const [topic, setTopic] = useState<TopicDetail | null>(null);
   const [flashcards, setFlashcards] = useState<Flashcard[]>([]);
   const [extraNotes, setExtraNotes] = useState<ExtraNote[]>([]);
+  const [sharedNotes, setSharedNotes] = useState<SharedTopicNote[]>([]);
+  const [viewingShared, setViewingShared] = useState<SharedTopicNote | null>(null);
+  const [viewerTab, setViewerTab] = useState<'ozet' | 'super' | 'sozlu'>('ozet');
   const [recordings, setRecordings] = useState<AudioRecording[]>([]);
   const [tab, setTab] = useState<TopicTab>('ozet');
   const [readStatus, setReadStatus] = useState<TopicStatus>('not_started');
+  const [isStarred, setIsStarred] = useState(false);
+  const [fromOffline, setFromOffline] = useState(false);
 
   // Ek bilgi formu
   const [noteCategory, setNoteCategory] = useState<ExtraNote['category']>('hoca_ipucu');
@@ -69,26 +90,66 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
   const [uploading, setUploading] = useState(false);
   const [transcribingId, setTranscribingId] = useState<number | null>(null);
 
+  const loadSharedNotes = async () => {
+    const sRes = await apiFetch<{ notes: SharedTopicNote[] }>(`/api/notes/topics/${topicId}/shared-notes`);
+    setSharedNotes(sRes.notes);
+  };
+
   const loadAll = async () => {
-    const [tRes, eRes, aRes] = await Promise.all([
-      apiFetch<{ topic: TopicDetail; flashcards: Flashcard[] }>(`/api/curriculum/topics/${topicId}`),
-      apiFetch<{ notes: ExtraNote[] }>(`/api/notes/topics/${topicId}/extra`),
-      apiFetch<{ recordings: AudioRecording[] }>(`/api/audio/topics/${topicId}/audio`),
-    ]);
-    setTopic(tRes.topic);
-    setFlashcards(tRes.flashcards);
-    setExtraNotes(eRes.notes);
-    setRecordings(aRes.recordings);
-    if (user) {
-      setReadStatus(tRes.topic.progress_status);
-    } else {
-      setReadStatus(getAnonTopicProgress()[tRes.topic.id] || 'not_started');
+    setFromOffline(false);
+    try {
+      const [tRes, eRes, sRes, aRes] = await Promise.all([
+        apiFetch<{ topic: TopicDetail; flashcards: Flashcard[] }>(`/api/curriculum/topics/${topicId}`),
+        apiFetch<{ notes: ExtraNote[] }>(`/api/notes/topics/${topicId}/extra`),
+        apiFetch<{ notes: SharedTopicNote[] }>(`/api/notes/topics/${topicId}/shared-notes`),
+        apiFetch<{ recordings: AudioRecording[] }>(`/api/audio/topics/${topicId}/audio`),
+      ]);
+      setTopic(tRes.topic);
+      setFlashcards(tRes.flashcards);
+      setExtraNotes(eRes.notes);
+      setSharedNotes(sRes.notes);
+      setRecordings(aRes.recordings);
+      if (user) {
+        setReadStatus(tRes.topic.progress_status);
+      } else {
+        setReadStatus(getAnonTopicProgress()[tRes.topic.id] || 'not_started');
+      }
+    } catch {
+      const offlineHit = getOfflineTopic(topicId);
+      if (offlineHit) {
+        setTopic(offlineHit);
+        setFromOffline(true);
+        setReadStatus(getAnonTopicProgress()[offlineHit.id] || 'not_started');
+      }
     }
   };
 
   useEffect(() => {
     loadAll().catch(() => undefined);
+    if (user) {
+      apiFetch<{ ids: { topic: number[] } }>('/api/notes/bookmarks')
+        .then((res) => setIsStarred(res.ids.topic.includes(topicId)))
+        .catch(() => undefined);
+    } else {
+      setIsStarred(getAnonBookmarks().topic.includes(topicId));
+    }
   }, [topicId, user]);
+
+  const toggleTopicStar = async () => {
+    if (user) {
+      try {
+        const res = await apiFetch<{ bookmarked: boolean }>('/api/notes/bookmarks/toggle', {
+          method: 'POST',
+          body: JSON.stringify({ item_type: 'topic', item_id: topicId }),
+        });
+        setIsStarred(res.bookmarked);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    setIsStarred(toggleAnonBookmark('topic', topicId));
+  };
 
   if (!topic) {
     return <div className="py-12 text-center text-sm text-stone-500">Konu yükleniyor...</div>;
@@ -224,7 +285,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
     { id: 'ozet', label: 'Detaylı Özet' },
     { id: 'super', label: 'Normal / Hızlı Özet' },
     ...(isStaj ? [{ id: 'sozlu' as TopicTab, label: 'Sözlü Özet / High-Yield' }] : []),
-    { id: 'ek', label: `Ek Bilgiler (${extraNotes.length})` },
+    { id: 'ek', label: `Kullanıcı Notları (${extraNotes.length + sharedNotes.length})` },
     { id: 'ses', label: `Ses Kayıtları (${recordings.length})` },
     { id: 'kartlar', label: `Flashcardlar (${flashcards.length})` },
   ];
@@ -242,6 +303,25 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
+          {fromOffline && (
+            <span className="inline-flex items-center gap-1 rounded-xl bg-amber-100 px-3 py-1.5 text-xs font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+              <WifiOff className="h-3.5 w-3.5" />
+              Çevrimdışı Paketten Gösteriliyor
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={toggleTopicStar}
+            title={isStarred ? 'Favorilerden çıkar' : 'Favorilere ekle'}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+              isStarred
+                ? 'border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                : 'border-stone-300 bg-white text-stone-700 hover:border-amber-400 dark:border-stone-700 dark:bg-clinic-darkSurface dark:text-stone-200'
+            }`}
+          >
+            <Star className="h-4 w-4 text-amber-500" fill={isStarred ? 'currentColor' : 'none'} />
+            {isStarred ? 'Favoride' : 'Favorile'}
+          </button>
           <button
             type="button"
             onClick={toggleRead}
@@ -302,13 +382,25 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
 
         <div className="pt-4">
           {tab === 'ozet' && (
-            <PersonalScratchpad topicId={topic.id} tabKey="ozet" user={user}>
+            <PersonalScratchpad
+              topicId={topic.id}
+              tabKey="ozet"
+              topicTitle={topic.title}
+              user={user}
+              onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
+            >
               <MarkdownBlock content={topic.summary} />
             </PersonalScratchpad>
           )}
 
           {tab === 'super' && (
-            <PersonalScratchpad topicId={topic.id} tabKey="super" user={user}>
+            <PersonalScratchpad
+              topicId={topic.id}
+              tabKey="super"
+              topicTitle={topic.title}
+              user={user}
+              onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
+            >
               <div className="space-y-4">
                 <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
                   <MarkdownBlock content={topic.super_summary} />
@@ -326,7 +418,13 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
           )}
 
           {tab === 'sozlu' && isStaj && (
-            <PersonalScratchpad topicId={topic.id} tabKey="sozlu" user={user}>
+            <PersonalScratchpad
+              topicId={topic.id}
+              tabKey="sozlu"
+              topicTitle={topic.title}
+              user={user}
+              onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
+            >
               <div className="space-y-4">
                 <div className="rounded-xl border border-stone-200 p-4 dark:border-stone-700">
                   <div className="mb-2 flex items-center justify-between">
@@ -359,7 +457,57 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
           )}
 
           {tab === 'ek' && (
-            <div className="space-y-4">
+            <div className="space-y-5">
+              {/* Sınıfın Paylaştığı Çizimli Notlar */}
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/20">
+                <h3 className="mb-2 flex items-center gap-1.5 text-xs font-bold text-clinic-teal">
+                  <Share2 className="h-4 w-4" />
+                  Sınıfın Paylaştığı Çizimli Notlar ({sharedNotes.length})
+                </h3>
+                {sharedNotes.length === 0 ? (
+                  <p className="text-xs text-stone-500">
+                    Henüz çizimli konu notunu paylaşan arkadaşın olmamış. Özet ekranındaki{' '}
+                    <strong>Sınıfla Paylaş</strong> düğmesiyle kendi çizimlerini paylaşabilirsin.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {sharedNotes.map((sn) => (
+                      <div
+                        key={sn.user_id}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-stone-200 bg-white p-3 text-xs dark:border-stone-700 dark:bg-stone-900"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded bg-clinic-teal px-1.5 py-0.5 text-[11px] font-bold text-white">
+                              @{sn.username}
+                            </span>
+                            {sn.shared_at && (
+                              <span className="text-[11px] text-stone-400">
+                                {new Date(sn.shared_at).toLocaleDateString('tr-TR')}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 truncate font-semibold text-stone-800 dark:text-stone-200">
+                            {sn.share_title || 'Çizimli Konu Özeti'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setViewerTab('ozet');
+                            setViewingShared(sn);
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-clinic-teal px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-800"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          Çizimleriyle İncele
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <form
                 onSubmit={addExtraNote}
                 className="rounded-xl border border-stone-200 bg-stone-50 p-4 dark:border-stone-700 dark:bg-stone-900/50"
@@ -640,6 +788,109 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Paylaşılan Çizimli Not Görüntüleyici Modalı */}
+      {viewingShared && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 p-3 sm:p-5">
+          <div className="mx-auto my-2 max-w-4xl rounded-2xl border border-stone-200 bg-white p-4 shadow-2xl sm:p-6 dark:border-stone-700 dark:bg-clinic-darkSurface">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 pb-3 dark:border-stone-800">
+              <div>
+                <h2 className="text-sm font-bold text-stone-900 dark:text-stone-100">
+                  {topic.title} — @{viewingShared.username} Notu
+                </h2>
+                {viewingShared.share_title && (
+                  <p className="text-xs text-stone-500">{viewingShared.share_title}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setViewingShared(null)}
+                className="inline-flex items-center gap-1 rounded-xl border border-stone-300 px-3 py-1.5 text-xs font-semibold hover:bg-stone-50 dark:border-stone-700"
+              >
+                <X className="h-4 w-4" />
+                Kapat
+              </button>
+            </div>
+
+            <div className="mb-4 flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => setViewerTab('ozet')}
+                className={`rounded-xl px-3 py-1.5 text-xs font-semibold ${
+                  viewerTab === 'ozet'
+                    ? 'bg-clinic-teal text-white'
+                    : 'bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-300'
+                }`}
+              >
+                Konu Özeti
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewerTab('super')}
+                className={`rounded-xl px-3 py-1.5 text-xs font-semibold ${
+                  viewerTab === 'super'
+                    ? 'bg-clinic-teal text-white'
+                    : 'bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-300'
+                }`}
+              >
+                Hızlı / Süper Özet
+              </button>
+              {isStaj && (
+                <button
+                  type="button"
+                  onClick={() => setViewerTab('sozlu')}
+                  className={`rounded-xl px-3 py-1.5 text-xs font-semibold ${
+                    viewerTab === 'sozlu'
+                      ? 'bg-clinic-teal text-white'
+                      : 'bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-300'
+                  }`}
+                >
+                  Sözlü Özeti
+                </button>
+              )}
+            </div>
+
+            <PersonalScratchpad
+              topicId={topic.id}
+              tabKey={viewerTab}
+              topicTitle={`${topic.title} — @${viewingShared.username}`}
+              user={user}
+              sharedNote={viewingShared}
+            >
+              {viewerTab === 'ozet' && <MarkdownBlock content={topic.summary} />}
+              {viewerTab === 'super' && (
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                    <MarkdownBlock content={topic.super_summary} />
+                  </div>
+                  {topic.high_yield_traps && (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30">
+                      <h3 className="mb-1 text-xs font-bold uppercase tracking-wide text-rose-800 dark:text-rose-300">
+                        Sınav Tuzakları
+                      </h3>
+                      <MarkdownBlock content={topic.high_yield_traps} />
+                    </div>
+                  )}
+                </div>
+              )}
+              {viewerTab === 'sozlu' && isStaj && (
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-stone-200 p-4 dark:border-stone-700">
+                    <h3 className="mb-2 text-sm font-bold text-clinic-teal">Sözlü Özeti</h3>
+                    <MarkdownBlock content={topic.oral_summary || 'Henüz sözlü özeti eklenmemiş.'} />
+                  </div>
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                    <h3 className="mb-2 text-sm font-bold text-amber-800 dark:text-amber-300">
+                      Sözlü Süper Özeti
+                    </h3>
+                    <MarkdownBlock content={topic.oral_super_summary || 'Henüz sözlü süper özeti eklenmemiş.'} />
+                  </div>
+                </div>
+              )}
+            </PersonalScratchpad>
+          </div>
         </div>
       )}
     </div>

@@ -252,8 +252,28 @@ CREATE TABLE IF NOT EXISTS user_topic_notes (
   text_note TEXT NOT NULL DEFAULT '',
   strokes_json TEXT NOT NULL DEFAULT '[]',
   canvas_height INTEGER NOT NULL DEFAULT 420,
+  is_shared INTEGER NOT NULL DEFAULT 0,
+  share_title TEXT NOT NULL DEFAULT '',
+  shared_at TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (user_id, topic_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_bookmarks (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL CHECK (item_type IN ('topic', 'flashcard', 'oral')),
+  item_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_id, item_type, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS study_activity_daily (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  activity_date TEXT NOT NULL,
+  cards_reviewed INTEGER NOT NULL DEFAULT 0,
+  oral_reviewed INTEGER NOT NULL DEFAULT 0,
+  study_minutes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, activity_date)
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp);

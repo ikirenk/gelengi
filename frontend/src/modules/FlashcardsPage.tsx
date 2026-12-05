@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRightLeft,
+  Award,
   BarChart3,
   BookOpen,
   CheckCircle2,
@@ -15,15 +16,21 @@ import {
   Plus,
   Search,
   Shuffle,
+  Star,
   Upload,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { CardOriginBadge } from '../components/CardOriginBadge';
+import { MockExamModal } from '../components/MockExamModal';
 import {
   canUserVerifyTerm,
+  getAnonBookmarks,
   getAnonSm2Map,
   getAnonTopicProgress,
+  recordAnonActivity,
   setAnonSm2State,
+  toggleAnonBookmark,
 } from '../storage';
 import type { Deck, Flashcard, Term, User } from '../types';
 
@@ -85,6 +92,8 @@ export const FlashcardsPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic 
   const [verifyNote, setVerifyNote] = useState<Record<number, string>>({});
   const [moveTarget, setMoveTarget] = useState<Record<number, number>>({});
   const [feedback, setFeedback] = useState('');
+  const [mockExamOpen, setMockExamOpen] = useState(false);
+  const [bookmarkedIds, setBookmarkedIds] = useState<Set<number>>(new Set());
 
   // Yeni kart ekleme
   const [newFront, setNewFront] = useState('');
@@ -161,6 +170,43 @@ export const FlashcardsPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic 
       prev && res.decks.some((d) => d.id === prev.id) ? prev : res.decks[0] || null
     );
     loadStats(res.decks).catch(() => undefined);
+  };
+
+  useEffect(() => {
+    if (user) {
+      apiFetch<{ ids: { flashcard: number[] } }>('/api/notes/bookmarks')
+        .then((res) => setBookmarkedIds(new Set(res.ids.flashcard)))
+        .catch(() => undefined);
+    } else {
+      setBookmarkedIds(new Set(getAnonBookmarks().flashcard));
+    }
+  }, [user?.id]);
+
+  const toggleCardStar = async (cardId: number) => {
+    if (user) {
+      try {
+        const res = await apiFetch<{ bookmarked: boolean }>('/api/notes/bookmarks/toggle', {
+          method: 'POST',
+          body: JSON.stringify({ item_type: 'flashcard', item_id: cardId }),
+        });
+        setBookmarkedIds((prev) => {
+          const next = new Set(prev);
+          if (res.bookmarked) next.add(cardId);
+          else next.delete(cardId);
+          return next;
+        });
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const nowStarred = toggleAnonBookmark('flashcard', cardId);
+    setBookmarkedIds((prev) => {
+      const next = new Set(prev);
+      if (nowStarred) next.add(cardId);
+      else next.delete(cardId);
+      return next;
+    });
   };
 
   const loadDeckCards = async (
@@ -302,6 +348,45 @@ export const FlashcardsPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic 
     );
   };
 
+  const startStudyDifficult = async () => {
+    if (!activeTerm) return;
+    setFeedback('');
+    if (user) {
+      await beginStudySession(
+        `/api/flashcards/study?termId=${activeTerm.id}&difficultOnly=true&shuffle=true`,
+        `${activeTerm.name} — Zorlandıklarım`,
+        'Zorlandığın (Tekrar / Zor veya düşük ease) kart bulunmuyor.'
+      );
+      return;
+    }
+    const anonMap = getAnonSm2Map();
+    const diffSet = new Set(
+      Object.entries(anonMap)
+        .filter(([, s]) => s.ease_factor < 2.1 || s.interval_days <= 1)
+        .map(([id]) => Number(id))
+    );
+    if (diffSet.size === 0) {
+      setFeedback('Zorlandığın (Tekrar / Zor) işaretli kart henüz yok.');
+      return;
+    }
+    const res = await apiFetch<{ cards: Flashcard[] }>(
+      `/api/flashcards/study?termId=${activeTerm.id}&includeAll=true&shuffle=true&limit=120`
+    );
+    const filtered = res.cards.filter((c) => diffSet.has(c.id));
+    if (filtered.length === 0) {
+      setFeedback('Bu dönemde zorlandığın kart bulunamadı.');
+      return;
+    }
+    seenIdsRef.current = new Set(filtered.map((c) => c.id));
+    setStudyBaseUrl('');
+    setStudyTitle(`${activeTerm.name} — Zorlandıklarım`);
+    setStudyQueue(filtered);
+    setSolvedCount(0);
+    setStudyTotal(filtered.length);
+    setHasMoreStudy(false);
+    setShowAnswer(false);
+  };
+
   const rateCard = async (card: Flashcard, quality: 1 | 2 | 3 | 4) => {
     const anonMap = getAnonSm2Map();
     const prev = anonMap[card.id];
@@ -319,7 +404,10 @@ export const FlashcardsPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic 
 
     if (!user) {
       setAnonSm2State(card.id, res.review);
+      recordAnonActivity('card', 1);
     }
+
+    loadStats(decks).catch(() => undefined);
 
     setShowAnswer(false);
     const remaining = studyQueue.slice(1);
@@ -458,26 +546,72 @@ export const FlashcardsPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic 
 
   const canVerify = selectedDeck ? canUserVerifyTerm(user, selectedDeck.term_id) : false;
 
+  useEffect(() => {
+    if (studyQueue.length === 0) return;
+    const current = studyQueue[0];
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (!showAnswer) setShowAnswer(true);
+      } else if (e.key === 'Escape') {
+        setStudyQueue([]);
+        setStudyBaseUrl('');
+        loadDecks().catch(() => undefined);
+      } else if (showAnswer && ['1', '2', '3', '4'].includes(e.key)) {
+        e.preventDefault();
+        rateCard(current, Number(e.key) as 1 | 2 | 3 | 4).catch(() => undefined);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [studyQueue, showAnswer]);
+
   if (studyQueue.length > 0) {
     const current = studyQueue[0];
     const displayTotal = Math.max(studyTotal, solvedCount + studyQueue.length);
     return (
       <div className="mx-auto max-w-2xl space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500">
-          <span>
-            {studyTitle} — Kart {solvedCount + 1} / {displayTotal} ({current.deck_name})
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-stone-200 bg-white px-4 py-2.5 text-xs shadow-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+          <span className="font-semibold text-stone-700 dark:text-stone-200">
+            {studyTitle} — Kart {solvedCount + 1} / {displayTotal}{' '}
+            <span className="font-normal text-stone-500">({current.deck_name})</span>
           </span>
           <button
             type="button"
             onClick={() => {
               setStudyQueue([]);
               setStudyBaseUrl('');
+              loadDecks().catch(() => undefined);
             }}
-            className="font-semibold text-stone-700 hover:underline dark:text-stone-300"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200"
           >
+            <X className="h-3.5 w-3.5" />
             Oturumu Bitir
           </button>
         </div>
+
+        {stats && stats.total > 0 && (
+          <div className="grid grid-cols-4 gap-2 text-center text-[11px]">
+            <div className="rounded-xl bg-sky-50 px-2 py-1.5 dark:bg-sky-950/40">
+              <div className="text-sky-700 dark:text-sky-300">Yeni</div>
+              <div className="font-extrabold text-sky-900 dark:text-sky-100">{stats.new_count}</div>
+            </div>
+            <div className="rounded-xl bg-amber-50 px-2 py-1.5 dark:bg-amber-950/40">
+              <div className="text-amber-700 dark:text-amber-300">Genç (&lt;21g)</div>
+              <div className="font-extrabold text-amber-900 dark:text-amber-100">{stats.young_count}</div>
+            </div>
+            <div className="rounded-xl bg-emerald-50 px-2 py-1.5 dark:bg-emerald-950/40">
+              <div className="text-emerald-700 dark:text-emerald-300">Olgun (≥21g)</div>
+              <div className="font-extrabold text-emerald-900 dark:text-emerald-100">{stats.mature_count}</div>
+            </div>
+            <div className="rounded-xl bg-stone-100 px-2 py-1.5 dark:bg-stone-800">
+              <div className="text-stone-600 dark:text-stone-400">Bugün Tekrar</div>
+              <div className="font-extrabold text-stone-900 dark:text-stone-100">{stats.due_reviews}</div>
+            </div>
+          </div>
+        )}
 
         <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-sm dark:border-stone-800 dark:bg-clinic-darkSurface">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -508,21 +642,35 @@ export const FlashcardsPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic 
                 </button>
               )}
             </div>
-            <span
-              className={`rounded-md px-2 py-0.5 font-semibold ${
-                current.answer_status === 'verified'
-                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => toggleCardStar(current.id)}
+                title={bookmarkedIds.has(current.id) ? 'Favorilerden çıkar' : 'Favorilere ekle'}
+                className={`rounded-lg border p-1 transition ${
+                  bookmarkedIds.has(current.id)
+                    ? 'border-amber-300 bg-amber-50 text-amber-500 dark:border-amber-800 dark:bg-amber-950/40'
+                    : 'border-stone-200 text-stone-400 hover:text-amber-500 dark:border-stone-700'
+                }`}
+              >
+                <Star className="h-3.5 w-3.5" fill={bookmarkedIds.has(current.id) ? 'currentColor' : 'none'} />
+              </button>
+              <span
+                className={`rounded-md px-2 py-0.5 font-semibold ${
+                  current.answer_status === 'verified'
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : current.answer_status === 'disputed'
+                      ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                }`}
+              >
+                {current.answer_status === 'verified'
+                  ? 'Kontrol Edildi'
                   : current.answer_status === 'disputed'
-                    ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-              }`}
-            >
-              {current.answer_status === 'verified'
-                ? 'Kontrol Edildi'
-                : current.answer_status === 'disputed'
-                  ? 'Tartışmalı'
-                  : 'Kontrol Bekliyor'}
-            </span>
+                    ? 'Tartışmalı'
+                    : 'Kontrol Bekliyor'}
+              </span>
+            </div>
           </div>
 
           <h2 className="text-lg font-bold leading-snug">{current.front}</h2>
@@ -586,6 +734,9 @@ export const FlashcardsPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic 
                   </div>
                 );
               })()}
+              <div className="text-center text-[11px] text-stone-400">
+                Kısayol: Space Cevabı Göster · 1-4 Puanla · Esc Oturumu Bitir
+              </div>
             </div>
           )}
         </div>
@@ -625,7 +776,7 @@ export const FlashcardsPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic 
       </label>
 
       {/* Çalışma Modları */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <button
           type="button"
           onClick={startStudyWholeTerm}
@@ -658,7 +809,42 @@ export const FlashcardsPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic 
             </div>
           </div>
         </button>
+
+        <button
+          type="button"
+          onClick={startStudyDifficult}
+          className="flex items-center gap-3 rounded-2xl border border-rose-200 bg-rose-50/70 p-4 text-left hover:border-rose-400 dark:border-rose-900 dark:bg-rose-950/30"
+        >
+          <Flame className="h-5 w-5 shrink-0 text-rose-600 dark:text-rose-400" />
+          <div>
+            <div className="text-xs font-bold text-rose-900 dark:text-rose-200">Zorlandığım Kartlar</div>
+            <div className="text-[11px] text-rose-700 dark:text-rose-300">
+              Tekrar / Zor dediğin kartları çalıştırır
+            </div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setMockExamOpen(true)}
+          className="flex items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50/70 p-4 text-left hover:border-amber-400 dark:border-amber-900 dark:bg-amber-950/30"
+        >
+          <Award className="h-5 w-5 shrink-0 text-clinic-amber" />
+          <div>
+            <div className="text-xs font-bold text-amber-900 dark:text-amber-200">Süreli Deneme Sınavı</div>
+            <div className="text-[11px] text-amber-700 dark:text-amber-300">
+              20–50 kartlık süreli test &amp; zayıf konu analizi
+            </div>
+          </div>
+        </button>
       </div>
+
+      <MockExamModal
+        open={mockExamOpen}
+        onClose={() => setMockExamOpen(false)}
+        activeTerm={activeTerm}
+        onOpenTopic={onOpenTopic}
+      />
 
       {feedback && (
         <div className="rounded-xl bg-emerald-50 px-4 py-2 text-xs font-semibold text-clinic-teal dark:bg-emerald-950/50">

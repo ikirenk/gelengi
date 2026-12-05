@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
+  Download,
   Eraser,
   Hand,
   Highlighter,
@@ -8,12 +10,14 @@ import {
   Plus,
   RotateCcw,
   Save,
+  Share2,
   Trash2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import type { User } from '../types';
+import { ContentDisclaimerBox } from './LegalNoticeModal';
+import type { SharedTopicNote, User } from '../types';
 
 export type ScratchpadTabKey = 'ozet' | 'super' | 'sozlu';
 type ToolMode = 'scroll' | 'pen' | 'highlighter' | 'eraser';
@@ -22,6 +26,9 @@ interface Props {
   topicId: number;
   user: User | null;
   tabKey?: ScratchpadTabKey;
+  topicTitle?: string;
+  onSharedChanged?: () => void;
+  sharedNote?: SharedTopicNote | null;
   children?: React.ReactNode;
 }
 
@@ -64,6 +71,14 @@ const HIGHLIGHTER_COLORS = [
   { label: 'Turuncu', value: '#fdba74' },
 ];
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 function pointToSegmentDist(
   px: number,
   py: number,
@@ -93,6 +108,67 @@ function hitTestStroke(s: Stroke, x: number, y: number): boolean {
     }
   }
   return false;
+}
+
+function drawStrokesToContext(
+  ctx: CanvasRenderingContext2D,
+  list: Stroke[],
+  isDark: boolean
+): void {
+  for (const s of list) {
+    const pts = s.points;
+    if (!pts || pts.length === 0) continue;
+    ctx.save();
+    if (s.tool === 'eraser' || s.eraser) {
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.globalAlpha = 1;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = Math.max(16, s.width * 5);
+      ctx.strokeStyle = 'rgba(0,0,0,1)';
+      ctx.fillStyle = 'rgba(0,0,0,1)';
+    } else if (s.tool === 'highlighter') {
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 0.34;
+      ctx.lineCap = 'butt';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = s.width;
+      ctx.strokeStyle = s.color;
+      ctx.fillStyle = s.color;
+    } else {
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = s.width;
+      const color = isDark && s.color === '#1c1917' ? '#e7e5e4' : s.color;
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+    }
+
+    if (pts.length === 1) {
+      ctx.beginPath();
+      ctx.arc(pts[0].x, pts[0].y, Math.max(0.8, ctx.lineWidth / 2), 0, Math.PI * 2);
+      ctx.fill();
+    } else if (pts.length === 2) {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      ctx.lineTo(pts[1].x, pts[1].y);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length - 1; i++) {
+        const midX = (pts[i].x + pts[i + 1].x) / 2;
+        const midY = (pts[i].y + pts[i + 1].y) / 2;
+        ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+      }
+      const last = pts[pts.length - 1];
+      ctx.lineTo(last.x, last.y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
 }
 
 function parseStoredBoard(
@@ -149,8 +225,13 @@ export const PersonalScratchpad: React.FC<Props> = ({
   topicId,
   user,
   tabKey = 'ozet',
+  topicTitle = '',
+  onSharedChanged,
+  sharedNote = null,
   children,
 }) => {
+  const isViewer = Boolean(sharedNote);
+
   const [readMode, setReadMode] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(READ_MODE_KEY);
@@ -161,6 +242,8 @@ export const PersonalScratchpad: React.FC<Props> = ({
     }
     return typeof window !== 'undefined' && window.innerWidth < 768;
   });
+
+  const effectiveReadMode = isViewer ? false : readMode;
 
   const [textNote, setTextNote] = useState('');
   const [strokes, setStrokes] = useState<Stroke[]>([]);
@@ -178,11 +261,21 @@ export const PersonalScratchpad: React.FC<Props> = ({
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [loaded, setLoaded] = useState(false);
 
+  // Temizle & Paylaş onay modalları
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [isShared, setIsShared] = useState(false);
+  const [shareTitle, setShareTitle] = useState('');
+  const [shareDisclaimer, setShareDisclaimer] = useState(false);
+  const [shareNotice, setShareNotice] = useState('');
+  const [sharingBusy, setSharingBusy] = useState(false);
+
   const [containerWidth, setContainerWidth] = useState(LOGICAL_WIDTH);
   const [logicalHeight, setLogicalHeight] = useState(520);
 
   const outerRef = useRef<HTMLDivElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
+  const contentWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const strokesRef = useRef<Stroke[]>([]);
@@ -217,9 +310,9 @@ export const PersonalScratchpad: React.FC<Props> = ({
     setCanUndo(true);
   };
 
-  // Dış konteyner genişliğini ölç (cihaz döndürme / responsive / mod değişimi)
+  // Dış konteyner genişliğini ölç
   useEffect(() => {
-    if (readMode) return;
+    if (effectiveReadMode) return;
     const updateWidth = () => {
       if (outerRef.current) {
         const w = outerRef.current.clientWidth;
@@ -234,11 +327,11 @@ export const PersonalScratchpad: React.FC<Props> = ({
       ro?.disconnect();
       window.removeEventListener('resize', updateWidth);
     };
-  }, [readMode]);
+  }, [effectiveReadMode]);
 
   // Sabit 760 px belgenin gerçek yüksekliğini ölç
   useEffect(() => {
-    if (readMode) return;
+    if (effectiveReadMode) return;
     const measureSheet = () => {
       if (sheetRef.current) {
         const h = Math.max(320, sheetRef.current.offsetHeight);
@@ -249,20 +342,43 @@ export const PersonalScratchpad: React.FC<Props> = ({
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measureSheet) : null;
     if (ro && sheetRef.current) ro.observe(sheetRef.current);
     return () => ro?.disconnect();
-  }, [extraHeight, children, tabKey, topicId, readMode]);
+  }, [extraHeight, children, tabKey, topicId, effectiveReadMode, sharedNote?.user_id]);
 
-  // Veriyi API veya localStorage'dan yükle
+  // Veriyi sharedNote, API veya localStorage'dan yükle
   useEffect(() => {
     setLoaded(false);
     setSaveStatus('idle');
     undoStackRef.current = [];
     setCanUndo(false);
+
+    if (sharedNote) {
+      setTextNote(sharedNote.text_note || '');
+      const map = parseStoredBoard(sharedNote.strokes_json, sharedNote.canvas_height);
+      tabsMapRef.current = map;
+      const cur = map[tabKey] || { strokes: [], extraHeight: DEFAULT_EXTRA_HEIGHT };
+      strokesRef.current = cur.strokes;
+      setStrokes(cur.strokes);
+      setExtraHeight(cur.extraHeight);
+      setIsShared(true);
+      setShareTitle(sharedNote.share_title || '');
+      setLoaded(true);
+      return;
+    }
+
     if (user) {
       apiFetch<{
-        note: { text_note: string; strokes_json: string; canvas_height: number };
+        note: {
+          text_note: string;
+          strokes_json: string;
+          canvas_height: number;
+          is_shared?: number;
+          share_title?: string;
+        };
       }>(`/api/notes/topics/${topicId}/personal`)
         .then((d) => {
           setTextNote(d.note.text_note || '');
+          setIsShared(Boolean(d.note.is_shared));
+          setShareTitle(d.note.share_title || '');
           const map = parseStoredBoard(d.note.strokes_json, d.note.canvas_height);
           tabsMapRef.current = map;
           const cur = map[tabKey] || { strokes: [], extraHeight: DEFAULT_EXTRA_HEIGHT };
@@ -273,6 +389,8 @@ export const PersonalScratchpad: React.FC<Props> = ({
         })
         .catch(() => setLoaded(true));
     } else {
+      setIsShared(false);
+      setShareTitle('');
       try {
         const raw = localStorage.getItem(localKey);
         if (raw) {
@@ -313,7 +431,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
       }
       setLoaded(true);
     }
-  }, [topicId, user?.id, tabKey]);
+  }, [topicId, user?.id, tabKey, sharedNote?.user_id, sharedNote?.strokes_json]);
 
   const redrawCanvas = useCallback(
     (list: Stroke[], activeStroke?: Stroke | null) => {
@@ -336,74 +454,20 @@ export const PersonalScratchpad: React.FC<Props> = ({
 
       const isDark = document.documentElement.classList.contains('dark');
       const all = activeStroke ? [...list, activeStroke] : list;
-      for (const s of all) {
-        const pts = s.points;
-        if (!pts || pts.length === 0) continue;
-        ctx.save();
-        if (s.tool === 'eraser' || s.eraser) {
-          ctx.globalCompositeOperation = 'destination-out';
-          ctx.globalAlpha = 1;
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-          ctx.lineWidth = Math.max(16, s.width * 5);
-          ctx.strokeStyle = 'rgba(0,0,0,1)';
-          ctx.fillStyle = 'rgba(0,0,0,1)';
-        } else if (s.tool === 'highlighter') {
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.globalAlpha = 0.34;
-          ctx.lineCap = 'butt';
-          ctx.lineJoin = 'round';
-          ctx.lineWidth = s.width;
-          ctx.strokeStyle = s.color;
-          ctx.fillStyle = s.color;
-        } else {
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.globalAlpha = 1;
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-          ctx.lineWidth = s.width;
-          const color = isDark && s.color === '#1c1917' ? '#e7e5e4' : s.color;
-          ctx.strokeStyle = color;
-          ctx.fillStyle = color;
-        }
-
-        if (pts.length === 1) {
-          ctx.beginPath();
-          ctx.arc(pts[0].x, pts[0].y, Math.max(0.8, ctx.lineWidth / 2), 0, Math.PI * 2);
-          ctx.fill();
-        } else if (pts.length === 2) {
-          ctx.beginPath();
-          ctx.moveTo(pts[0].x, pts[0].y);
-          ctx.lineTo(pts[1].x, pts[1].y);
-          ctx.stroke();
-        } else {
-          // Orta nokta kuadratik Bezier yumuşatma: köşeli/keskin kırılmaları engeller
-          ctx.beginPath();
-          ctx.moveTo(pts[0].x, pts[0].y);
-          for (let i = 1; i < pts.length - 1; i++) {
-            const midX = (pts[i].x + pts[i + 1].x) / 2;
-            const midY = (pts[i].y + pts[i + 1].y) / 2;
-            ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
-          }
-          const last = pts[pts.length - 1];
-          ctx.lineTo(last.x, last.y);
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
+      drawStrokesToContext(ctx, all, isDark);
     },
     [logicalHeight]
   );
 
   useEffect(() => {
-    if (!readMode) {
+    if (!effectiveReadMode) {
       redrawCanvas(strokes);
     }
-  }, [strokes, logicalHeight, loaded, readMode, redrawCanvas]);
+  }, [strokes, logicalHeight, loaded, effectiveReadMode, redrawCanvas]);
 
   // Tabletlerde kalem/parmak çizerken veya 2 parmakla yakınlaştırırken sayfanın zıplamasını engelle
   useEffect(() => {
-    if (readMode) return;
+    if (effectiveReadMode || isViewer) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onTouchPrevent = (e: TouchEvent) => {
@@ -416,7 +480,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
       const hasStylus = touches.some(
         (t) => (t as Touch & { touchType?: string }).touchType === 'stylus'
       );
-      if (activePenRef.current || hasStylus) {
+      if (hasStylus || drawingStrokeRef.current !== null || isErasingRef.current) {
         e.preventDefault();
       }
     };
@@ -426,7 +490,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
       canvas.removeEventListener('touchstart', onTouchPrevent);
       canvas.removeEventListener('touchmove', onTouchPrevent);
     };
-  }, [tool, penOnly, readMode]);
+  }, [tool, penOnly, effectiveReadMode, isViewer]);
 
   const buildBoardPayload = (nextStrokes: Stroke[], nextExtraH: number): StoredBoardV2 => {
     const nextTabs = {
@@ -442,6 +506,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
   };
 
   const persistNow = async (nextText: string, nextStrokes: Stroke[], nextExtraH: number) => {
+    if (isViewer) return;
     setSaveStatus('saving');
     const board = buildBoardPayload(nextStrokes, nextExtraH);
     const boundedHeight = Math.min(12000, Math.max(320, Math.round(nextExtraH)));
@@ -472,7 +537,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
   };
 
   const schedulePersist = (nextText: string, nextStrokes: Stroke[], nextExtraH: number) => {
-    if (!loaded) return;
+    if (!loaded || isViewer) return;
     setSaveStatus('saving');
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
@@ -504,6 +569,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
   };
 
   const handlePointerEnter = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isViewer) return;
     if (e.pointerType === 'pen') {
       activePenRef.current = true;
       e.currentTarget.style.touchAction = 'none';
@@ -511,12 +577,11 @@ export const PersonalScratchpad: React.FC<Props> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (tool === 'scroll') return;
+    if (isViewer || tool === 'scroll') return;
 
     if (e.pointerType === 'touch') {
       activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (activeTouchesRef.current.size >= 2) {
-        // İki parmak yaklaştırma / kaydırma başladı: yarım kalan çizimi iptal et
         if (drawingStrokeRef.current) {
           drawingStrokeRef.current = null;
           redrawCanvas(strokesRef.current);
@@ -529,6 +594,11 @@ export const PersonalScratchpad: React.FC<Props> = ({
           midY: (pts[0].y + pts[1].y) / 2,
         };
         e.preventDefault();
+        return;
+      }
+      if (penOnly) {
+        activePenRef.current = false;
+        e.currentTarget.style.touchAction = 'pan-x pan-y';
         return;
       }
     }
@@ -576,6 +646,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isViewer) return;
     if (e.pointerType === 'touch' && activeTouchesRef.current.has(e.pointerId)) {
       activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (activeTouchesRef.current.size === 2) {
@@ -623,7 +694,6 @@ export const PersonalScratchpad: React.FC<Props> = ({
     for (const ev of eventsToProcess) {
       const pt = getPointFromClient(ev.clientX, ev.clientY, rect);
       const last = stroke.points[stroke.points.length - 1];
-      // 1.5 px altı mikro el titremesini eleyip kırılmaları önle
       if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 1.5) {
         stroke.points.push(pt);
         added = true;
@@ -635,6 +705,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isViewer) return;
     if (e.pointerType === 'touch') {
       activeTouchesRef.current.delete(e.pointerId);
       if (activeTouchesRef.current.size < 2) {
@@ -644,7 +715,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
     if (e.pointerType === 'pen') {
       activePenRef.current = false;
       if (penOnly) {
-        e.currentTarget.style.touchAction = 'pan-y';
+        e.currentTarget.style.touchAction = 'pan-x pan-y';
       }
     }
 
@@ -668,10 +739,11 @@ export const PersonalScratchpad: React.FC<Props> = ({
   };
 
   const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isViewer) return;
     if (e.pointerType === 'pen' && !drawingStrokeRef.current && !isErasingRef.current) {
       activePenRef.current = false;
       if (penOnly) {
-        e.currentTarget.style.touchAction = 'pan-y';
+        e.currentTarget.style.touchAction = 'pan-x pan-y';
       }
     }
   };
@@ -692,7 +764,8 @@ export const PersonalScratchpad: React.FC<Props> = ({
     schedulePersist(textNote, prev, extraHeight);
   };
 
-  const handleClear = () => {
+  const confirmClearStrokes = () => {
+    setConfirmClearOpen(false);
     if (strokesRef.current.length === 0) return;
     pushUndoSnapshot(strokesRef.current);
     strokesRef.current = [];
@@ -710,10 +783,183 @@ export const PersonalScratchpad: React.FC<Props> = ({
     setZoom((z) => Math.min(3, Math.max(0.75, Number((z + delta).toFixed(2)))));
   };
 
+  // Konu metnini ve üstüne yapılan çizim / fosforlu katmanını tek A4 PDF olarak yazdır / indir
+  const handleExportPdf = () => {
+    const summaryHtml = contentWrapRef.current?.innerHTML || '';
+    let exportHeight = logicalHeight;
+
+    if (effectiveReadMode || !sheetRef.current) {
+      const meas = document.createElement('div');
+      meas.style.position = 'fixed';
+      meas.style.left = '-99999px';
+      meas.style.top = '0';
+      meas.style.width = `${LOGICAL_WIDTH}px`;
+      meas.innerHTML = `<div class="p-4">${summaryHtml}</div>`;
+      document.body.appendChild(meas);
+      const maxStrokeY = strokesRef.current.reduce((mx, s) => {
+        for (const p of s.points) {
+          if (p.y > mx) mx = p.y;
+        }
+        return mx;
+      }, 0);
+      exportHeight = Math.max(
+        420,
+        meas.offsetHeight + extraHeight,
+        Math.ceil(maxStrokeY + 40)
+      );
+      document.body.removeChild(meas);
+    }
+
+    const offscreen = document.createElement('canvas');
+    const pdfScale = Math.min(2, 12000 / Math.max(1, exportHeight));
+    offscreen.width = Math.round(LOGICAL_WIDTH * pdfScale);
+    offscreen.height = Math.round(exportHeight * pdfScale);
+    const octx = offscreen.getContext('2d');
+    if (octx) {
+      octx.setTransform(pdfScale, 0, 0, pdfScale, 0, 0);
+      drawStrokesToContext(octx, strokesRef.current, false);
+    }
+    const pngUrl = offscreen.toDataURL('image/png');
+
+    const headStyles = Array.from(document.querySelectorAll('style, link[rel="stylesheet"]'))
+      .map((el) => el.outerHTML)
+      .join('\n');
+
+    const tabLabel =
+      tabKey === 'super' ? 'Hızlı / Süper Özet' : tabKey === 'sozlu' ? 'Sözlü Özeti' : 'Detaylı Özet';
+    const headerTitle = topicTitle ? `${topicTitle} — ${tabLabel}` : tabLabel;
+
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    document.body.appendChild(iframe);
+
+    const doc = iframe.contentDocument;
+    if (!doc) {
+      document.body.removeChild(iframe);
+      return;
+    }
+
+    doc.open();
+    doc.write(`<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="utf-8" />
+    <title>${escapeHtml(headerTitle)} — Gelengi PDF</title>
+    ${headStyles}
+    <style>
+      @page { size: A4; margin: 10mm; }
+      html, body { background: #ffffff !important; color: #1c1917 !important; margin: 0; padding: 0; }
+      .print-wrap { width: ${LOGICAL_WIDTH}px; max-width: 100%; margin: 0 auto; }
+      .sheet-box { position: relative; width: ${LOGICAL_WIDTH}px; min-height: ${exportHeight}px; background: #ffffff; }
+      .stroke-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
+    </style>
+  </head>
+  <body>
+    <div class="print-wrap">
+      <div style="border-bottom: 1px solid #e7e5e4; padding-bottom: 8px; margin-bottom: 12px; display: flex; justify-content: space-between; font-size: 12px; color: #57534e;">
+        <strong style="color:#0F6B5E; font-size: 14px;">${escapeHtml(headerTitle)}</strong>
+        <span>Gelengi Çalışma Notu</span>
+      </div>
+      <div class="sheet-box">
+        <div class="p-4">${summaryHtml}</div>
+        <div style="height:${extraHeight}px; border-top:1px dashed #d6d3d1; padding:8px 16px; background-image:repeating-linear-gradient(to bottom, transparent 0px, transparent 27px, rgba(120,113,108,0.22) 27px, rgba(120,113,108,0.22) 28px);">
+          <span style="font-size:11px; color:#a8a29e;">Ek Serbest Çizim & Not Alanı</span>
+        </div>
+        <img id="stroke-img" class="stroke-layer" src="${pngUrl}" />
+      </div>
+      ${
+        textNote.trim()
+          ? `<div style="margin-top: 16px; border: 1px solid #d6d3d1; border-radius: 10px; padding: 12px; background: #fafaf9;">
+              <div style="font-size: 12px; font-weight: 700; margin-bottom: 6px;">Kişisel Klavye Notu</div>
+              <div style="font-size: 12px; white-space: pre-wrap; line-height: 1.5;">${escapeHtml(textNote)}</div>
+            </div>`
+          : ''
+      }
+    </div>
+  </body>
+</html>`);
+    doc.close();
+
+    const triggerPrint = () => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } finally {
+        setTimeout(() => {
+          if (iframe.parentNode) document.body.removeChild(iframe);
+        }, 1500);
+      }
+    };
+
+    const img = doc.getElementById('stroke-img') as HTMLImageElement | null;
+    if (img && !img.complete) {
+      img.onload = triggerPrint;
+      img.onerror = triggerPrint;
+    } else {
+      setTimeout(triggerPrint, 250);
+    }
+  };
+
+  const openShareModal = () => {
+    setShareDisclaimer(false);
+    setShareNotice('');
+    setShareModalOpen(true);
+  };
+
+  const confirmShareWithClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !shareDisclaimer) return;
+    setSharingBusy(true);
+    setShareNotice('');
+    try {
+      const board = buildBoardPayload(strokesRef.current, extraHeight);
+      const boundedHeight = Math.min(12000, Math.max(320, Math.round(extraHeight)));
+      await apiFetch(`/api/notes/topics/${topicId}/personal/share`, {
+        method: 'POST',
+        body: JSON.stringify({
+          share_title: shareTitle.trim(),
+          text_note: textNote,
+          strokes_json: JSON.stringify(board),
+          canvas_height: boundedHeight,
+        }),
+      });
+      setIsShared(true);
+      setShareModalOpen(false);
+      onSharedChanged?.();
+    } catch (err) {
+      setShareNotice(err instanceof Error ? err.message : 'Paylaşılamadı.');
+    } finally {
+      setSharingBusy(false);
+    }
+  };
+
+  const handleUnshare = async () => {
+    if (!user) return;
+    setSharingBusy(true);
+    setShareNotice('');
+    try {
+      await apiFetch(`/api/notes/topics/${topicId}/personal/share`, {
+        method: 'DELETE',
+      });
+      setIsShared(false);
+      setShareModalOpen(false);
+      onSharedChanged?.();
+    } catch (err) {
+      setShareNotice(err instanceof Error ? err.message : 'Paylaşım kaldırılamadı.');
+    } finally {
+      setSharingBusy(false);
+    }
+  };
+
   const activeSwatches = tool === 'highlighter' ? HIGHLIGHTER_COLORS : PEN_COLORS;
   const activeColor = tool === 'highlighter' ? highlightColor : penColor;
 
-  if (readMode) {
+  if (effectiveReadMode) {
     return (
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50/90 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900/60">
@@ -726,17 +972,30 @@ export const PersonalScratchpad: React.FC<Props> = ({
               <span className="text-[11px] text-stone-500">{strokes.length} çizim kayıtlı</span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={() => toggleReadMode(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-clinic-teal px-3 py-1.5 font-semibold text-white hover:bg-emerald-800"
-          >
-            <PenTool className="h-3.5 w-3.5" />
-            Kalem &amp; Not Moduna Geç
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleExportPdf}
+              className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 font-semibold text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+            >
+              <Download className="h-3.5 w-3.5" />
+              PDF İndir
+            </button>
+            <button
+              type="button"
+              onClick={() => toggleReadMode(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-clinic-teal px-3 py-1.5 font-semibold text-white hover:bg-emerald-800"
+            >
+              <PenTool className="h-3.5 w-3.5" />
+              Kalem &amp; Not Moduna Geç
+            </button>
+          </div>
         </div>
 
-        <div className="rounded-xl border border-stone-200 bg-white p-4 dark:border-stone-700 dark:bg-stone-900/70">
+        <div
+          ref={contentWrapRef}
+          className="rounded-xl border border-stone-200 bg-white p-4 dark:border-stone-700 dark:bg-stone-900/70"
+        >
           {children}
         </div>
 
@@ -771,197 +1030,274 @@ export const PersonalScratchpad: React.FC<Props> = ({
 
   return (
     <div className="space-y-4">
-      {/* Yapışkan Kalem, Fosforlu, Obje Silgisi & Zoom Araç Çubuğu */}
-      <div className="sticky top-14 z-20 flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-white/95 px-3 py-2 text-xs shadow-sm backdrop-blur dark:border-stone-700 dark:bg-stone-900/95">
-        <div className="flex items-center gap-1 rounded-lg bg-stone-100 p-0.5 dark:bg-stone-800">
-          <button
-            type="button"
-            onClick={() => setTool('scroll')}
-            title="Kaydır / Metin Seç"
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
-              tool === 'scroll'
-                ? 'bg-white text-clinic-teal shadow-sm dark:bg-stone-900'
-                : 'text-stone-600 dark:text-stone-300'
-            }`}
-          >
-            <Hand className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Kaydır</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTool('pen')}
-            title="Kalem"
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
-              tool === 'pen'
-                ? 'bg-white text-clinic-teal shadow-sm dark:bg-stone-900'
-                : 'text-stone-600 dark:text-stone-300'
-            }`}
-          >
-            <PenTool className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Kalem</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTool('highlighter')}
-            title="Fosforlu Kalem"
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
-              tool === 'highlighter'
-                ? 'bg-amber-200 text-amber-950 shadow-sm'
-                : 'text-stone-600 dark:text-stone-300'
-            }`}
-          >
-            <Highlighter className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Fosforlu</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTool('eraser')}
-            title="Obje Silgisi (Dokunduğun çizgiyi siler)"
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
-              tool === 'eraser'
-                ? 'bg-amber-100 text-amber-900 shadow-sm dark:bg-amber-950 dark:text-amber-200'
-                : 'text-stone-600 dark:text-stone-300'
-            }`}
-          >
-            <Eraser className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Silgi</span>
-          </button>
-        </div>
+      {/* Üst Araç Çubuğu: Paylaşımlı İzleyici vs Kişisel Düzenleyici */}
+      {isViewer ? (
+        <div className="sticky top-14 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/95 px-3 py-2 text-xs shadow-sm backdrop-blur dark:border-emerald-900 dark:bg-emerald-950/90">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-md bg-clinic-teal px-2 py-0.5 font-bold text-white">
+              @{sharedNote?.username}
+            </span>
+            {sharedNote?.share_title && (
+              <span className="font-semibold text-stone-800 dark:text-stone-200">
+                {sharedNote.share_title}
+              </span>
+            )}
+            <span className="text-[11px] text-stone-500">
+              ({strokes.length} çizim)
+            </span>
+          </div>
 
-        {(tool === 'pen' || tool === 'highlighter') && (
-          <>
-            <div className="flex items-center gap-1.5">
-              {activeSwatches.map((c) => (
-                <button
-                  key={c.value}
-                  type="button"
-                  title={c.label}
-                  onClick={() =>
-                    tool === 'highlighter' ? setHighlightColor(c.value) : setPenColor(c.value)
-                  }
-                  className={`h-5 w-5 rounded-full border-2 ${
-                    activeColor === c.value
-                      ? 'scale-110 border-amber-500'
-                      : 'border-stone-300 dark:border-stone-600'
-                  }`}
-                  style={{ backgroundColor: c.value }}
-                />
-              ))}
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-1.5 py-0.5 dark:border-stone-700 dark:bg-stone-900">
+              <button
+                type="button"
+                onClick={() => adjustZoom(-0.25)}
+                disabled={zoom <= 0.75}
+                title="Uzaklaştır"
+                className="rounded p-0.5 hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-stone-800"
+              >
+                <ZoomOut className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom(1)}
+                className="min-w-[38px] text-center text-[11px] font-semibold"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => adjustZoom(0.25)}
+                disabled={zoom >= 3}
+                title="Yaklaştır"
+                className="rounded p-0.5 hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-stone-800"
+              >
+                <ZoomIn className="h-3.5 w-3.5" />
+              </button>
             </div>
-
-            <select
-              value={tool === 'highlighter' ? highlightWidth : penWidth}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (tool === 'highlighter') setHighlightWidth(v);
-                else setPenWidth(v);
-              }}
-              className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-[11px] dark:border-stone-700 dark:bg-stone-900"
+            <button
+              type="button"
+              onClick={handleExportPdf}
+              className="inline-flex items-center gap-1 rounded-lg bg-clinic-teal px-3 py-1.5 font-semibold text-white hover:bg-emerald-800"
             >
-              {tool === 'highlighter' ? (
-                <>
-                  <option value={14}>İnce Fosforlu</option>
-                  <option value={20}>Orta Fosforlu</option>
-                  <option value={28}>Kalın Fosforlu</option>
-                </>
-              ) : (
-                <>
-                  <option value={1.5}>İnce</option>
-                  <option value={2.5}>Orta</option>
-                  <option value={4.5}>Kalın</option>
-                </>
-              )}
-            </select>
-          </>
-        )}
-
-        {/* Yaklaştırma Kontrolleri */}
-        <div className="flex items-center gap-1 rounded-lg border border-stone-200 px-1.5 py-0.5 dark:border-stone-700">
-          <button
-            type="button"
-            onClick={() => adjustZoom(-0.25)}
-            disabled={zoom <= 0.75}
-            title="Uzaklaştır"
-            className="rounded p-0.5 hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-stone-800"
-          >
-            <ZoomOut className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoom(1)}
-            title="Varsayılan (%100)"
-            className="min-w-[38px] text-center text-[11px] font-semibold"
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            onClick={() => adjustZoom(0.25)}
-            disabled={zoom >= 3}
-            title="Yaklaştır"
-            className="rounded p-0.5 hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-stone-800"
-          >
-            <ZoomIn className="h-3.5 w-3.5" />
-          </button>
+              <Download className="h-3.5 w-3.5" />
+              PDF İndir
+            </button>
+          </div>
         </div>
+      ) : (
+        <div className="sticky top-14 z-20 flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-white/95 px-3 py-2 text-xs shadow-sm backdrop-blur dark:border-stone-700 dark:bg-stone-900/95">
+          <div className="flex items-center gap-1 rounded-lg bg-stone-100 p-0.5 dark:bg-stone-800">
+            <button
+              type="button"
+              onClick={() => setTool('scroll')}
+              title="Kaydır / Metin Seç"
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
+                tool === 'scroll'
+                  ? 'bg-white text-clinic-teal shadow-sm dark:bg-stone-900'
+                  : 'text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              <Hand className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Kaydır</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTool('pen')}
+              title="Kalem"
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
+                tool === 'pen'
+                  ? 'bg-white text-clinic-teal shadow-sm dark:bg-stone-900'
+                  : 'text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              <PenTool className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Kalem</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTool('highlighter')}
+              title="Fosforlu Kalem"
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
+                tool === 'highlighter'
+                  ? 'bg-amber-200 text-amber-950 shadow-sm'
+                  : 'text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              <Highlighter className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Fosforlu</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTool('eraser')}
+              title="Obje Silgisi (Dokunduğun çizgiyi siler)"
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
+                tool === 'eraser'
+                  ? 'bg-amber-100 text-amber-900 shadow-sm dark:bg-amber-950 dark:text-amber-200'
+                  : 'text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              <Eraser className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Silgi</span>
+            </button>
+          </div>
 
-        <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-stone-200 px-2 py-1 dark:border-stone-700">
-          <input
-            type="checkbox"
-            checked={penOnly}
-            onChange={(e) => setPenOnly(e.target.checked)}
-            className="accent-clinic-teal"
-          />
-          <span>Yalnız Kalem (Avuç Reddi)</span>
-        </label>
+          {(tool === 'pen' || tool === 'highlighter') && (
+            <>
+              <div className="flex items-center gap-1.5">
+                {activeSwatches.map((c) => (
+                  <button
+                    key={c.value}
+                    type="button"
+                    title={c.label}
+                    onClick={() =>
+                      tool === 'highlighter' ? setHighlightColor(c.value) : setPenColor(c.value)
+                    }
+                    className={`h-5 w-5 rounded-full border-2 ${
+                      activeColor === c.value
+                        ? 'scale-110 border-amber-500'
+                        : 'border-stone-300 dark:border-stone-600'
+                    }`}
+                    style={{ backgroundColor: c.value }}
+                  />
+                ))}
+              </div>
 
-        <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] text-stone-500">
-            {saveStatus === 'saving'
-              ? 'Kaydediliyor...'
-              : saveStatus === 'saved'
-                ? 'Kaydedildi'
-                : ''}
-          </span>
-          <button
-            type="button"
-            onClick={() => toggleReadMode(true)}
-            title="Telefonda rahat okumak için sadece okuma moduna geç"
-            className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 font-semibold text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
-          >
-            <BookOpen className="h-3 w-3" />
-            <span>Sadece Oku</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleUndo}
-            disabled={!canUndo && strokes.length === 0}
-            className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 disabled:opacity-40 dark:border-stone-700"
-          >
-            <RotateCcw className="h-3 w-3" />
-            <span className="hidden sm:inline">Geri Al</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleClear}
-            disabled={strokes.length === 0}
-            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2 py-1 text-rose-700 disabled:opacity-40 dark:border-rose-900 dark:text-rose-300"
-          >
-            <Trash2 className="h-3 w-3" />
-            <span className="hidden sm:inline">Temizle</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => persistNow(textNote, strokesRef.current, extraHeight)}
-            className="inline-flex items-center gap-1 rounded-lg bg-clinic-teal px-2.5 py-1 font-semibold text-white hover:bg-emerald-800"
-          >
-            <Save className="h-3 w-3" />
-            Kaydet
-          </button>
+              <select
+                value={tool === 'highlighter' ? highlightWidth : penWidth}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (tool === 'highlighter') setHighlightWidth(v);
+                  else setPenWidth(v);
+                }}
+                className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-[11px] dark:border-stone-700 dark:bg-stone-900"
+              >
+                {tool === 'highlighter' ? (
+                  <>
+                    <option value={14}>İnce Fosforlu</option>
+                    <option value={20}>Orta Fosforlu</option>
+                    <option value={28}>Kalın Fosforlu</option>
+                  </>
+                ) : (
+                  <>
+                    <option value={1.5}>İnce</option>
+                    <option value={2.5}>Orta</option>
+                    <option value={4.5}>Kalın</option>
+                  </>
+                )}
+              </select>
+            </>
+          )}
+
+          <div className="flex items-center gap-1 rounded-lg border border-stone-200 px-1.5 py-0.5 dark:border-stone-700">
+            <button
+              type="button"
+              onClick={() => adjustZoom(-0.25)}
+              disabled={zoom <= 0.75}
+              title="Uzaklaştır"
+              className="rounded p-0.5 hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-stone-800"
+            >
+              <ZoomOut className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom(1)}
+              title="Varsayılan (%100)"
+              className="min-w-[38px] text-center text-[11px] font-semibold"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => adjustZoom(0.25)}
+              disabled={zoom >= 3}
+              title="Yaklaştır"
+              className="rounded p-0.5 hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-stone-800"
+            >
+              <ZoomIn className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-stone-200 px-2 py-1 dark:border-stone-700">
+            <input
+              type="checkbox"
+              checked={penOnly}
+              onChange={(e) => setPenOnly(e.target.checked)}
+              className="accent-clinic-teal"
+            />
+            <span>Yalnız Kalem (Avuç Reddi)</span>
+          </label>
+
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-stone-500">
+              {saveStatus === 'saving'
+                ? 'Kaydediliyor...'
+                : saveStatus === 'saved'
+                  ? 'Kaydedildi'
+                  : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => toggleReadMode(true)}
+              title="Telefonda rahat okumak için sadece okuma moduna geç"
+              className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 font-semibold text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+            >
+              <BookOpen className="h-3 w-3" />
+              <span>Sadece Oku</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportPdf}
+              title="Yazılı özeti üstündeki çizimlerle birlikte PDF olarak indir"
+              className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 font-semibold text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+            >
+              <Download className="h-3 w-3" />
+              <span className="hidden sm:inline">PDF İndir</span>
+            </button>
+            <button
+              type="button"
+              onClick={openShareModal}
+              title="Çizimli notunu sınıf arkadaşlarınla paylaş"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-semibold ${
+                isShared
+                  ? 'border-emerald-300 bg-emerald-50 text-clinic-teal dark:border-emerald-800 dark:bg-emerald-950/50'
+                  : 'border-stone-200 text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800'
+              }`}
+            >
+              <Share2 className="h-3 w-3" />
+              <span>{isShared ? 'Paylaşıldı' : 'Sınıfla Paylaş'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={!canUndo && strokes.length === 0}
+              className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 disabled:opacity-40 dark:border-stone-700"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span className="hidden sm:inline">Geri Al</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmClearOpen(true)}
+              disabled={strokes.length === 0}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2 py-1 text-rose-700 disabled:opacity-40 dark:border-rose-900 dark:text-rose-300"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span className="hidden sm:inline">Temizle</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => persistNow(textNote, strokesRef.current, extraHeight)}
+              className="inline-flex items-center gap-1 rounded-lg bg-clinic-teal px-2.5 py-1 font-semibold text-white hover:bg-emerald-800"
+            >
+              <Save className="h-3 w-3" />
+              Kaydet
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Platformlar arası sabit oranlı (760 px mantıksal genişlik) yazılı özet + üstü çizim kağıdı */}
+      {/* Sabit 760 px belge katmanı + üstü çizim kağıdı */}
       <div
         ref={outerRef}
         className="w-full overflow-x-auto overflow-y-hidden rounded-xl border border-stone-200 bg-white dark:border-stone-700 dark:bg-stone-900/70"
@@ -977,7 +1313,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
         >
           <div
             ref={sheetRef}
-            className={tool === 'scroll' ? 'select-text' : 'select-none'}
+            className={isViewer || tool === 'scroll' ? 'select-text' : 'select-none'}
             style={{
               width: `${LOGICAL_WIDTH}px`,
               transform: `scale(${effectiveScale})`,
@@ -985,10 +1321,10 @@ export const PersonalScratchpad: React.FC<Props> = ({
               position: 'relative',
             }}
           >
-            {/* Yazılı özet katmanı */}
-            <div className="p-4">{children}</div>
+            <div ref={contentWrapRef} className="p-4">
+              {children}
+            </div>
 
-            {/* Alttaki uzatılabilir çizgili not defteri alanı */}
             <div
               className="border-t border-dashed border-stone-300 px-4 pt-2 dark:border-stone-700"
               style={{
@@ -1002,7 +1338,6 @@ export const PersonalScratchpad: React.FC<Props> = ({
               </span>
             </div>
 
-            {/* Yazının ve boş alanın tamamını kaplayan çizim, fosforlu ve obje silgisi katmanı */}
             <canvas
               ref={canvasRef}
               onPointerEnter={handlePointerEnter}
@@ -1017,42 +1352,196 @@ export const PersonalScratchpad: React.FC<Props> = ({
                 width: `${LOGICAL_WIDTH}px`,
                 height: `${logicalHeight}px`,
                 zIndex: 10,
-                pointerEvents: tool === 'scroll' ? 'none' : 'auto',
-                touchAction: tool === 'scroll' ? 'auto' : penOnly ? 'pan-y' : 'none',
+                pointerEvents: isViewer || tool === 'scroll' ? 'none' : 'auto',
+                touchAction: isViewer || tool === 'scroll' ? 'auto' : penOnly ? 'pan-x pan-y' : 'none',
                 cursor:
-                  tool === 'scroll' ? 'text' : tool === 'eraser' ? 'cell' : 'crosshair',
+                  isViewer || tool === 'scroll'
+                    ? 'text'
+                    : tool === 'eraser'
+                      ? 'cell'
+                      : 'crosshair',
               }}
             />
           </div>
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={handleExtend}
-        className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-stone-300 bg-white py-2 text-xs font-semibold text-stone-700 hover:border-clinic-teal hover:text-clinic-teal dark:border-stone-700 dark:bg-stone-950 dark:text-stone-300"
-      >
-        <Plus className="h-3.5 w-3.5" />
-        Alt Çizim Alanını Uzat (+400 px · Şu an {extraHeight} px)
-      </button>
+      {!isViewer && (
+        <button
+          type="button"
+          onClick={handleExtend}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-stone-300 bg-white py-2 text-xs font-semibold text-stone-700 hover:border-clinic-teal hover:text-clinic-teal dark:border-stone-700 dark:bg-stone-950 dark:text-stone-300"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          Alt Çizim Alanını Uzat (+400 px · Şu an {extraHeight} px)
+        </button>
+      )}
 
-      {/* Klavye ile Kişisel Not */}
-      <section className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50/70 p-3 dark:border-stone-700 dark:bg-stone-900/50">
-        <h3 className="text-xs font-bold text-stone-800 dark:text-stone-200">
-          Kişisel Klavye Notum (Sana Özel Kaydedilir)
-        </h3>
-        <textarea
-          rows={3}
-          value={textNote}
-          onChange={(e) => {
-            const val = e.target.value;
-            setTextNote(val);
-            schedulePersist(val, strokesRef.current, extraHeight);
-          }}
-          placeholder="Klavye ile kendine özel notlar, hatırlatmalar veya sorular yaz..."
-          className="w-full rounded-xl border border-stone-300 bg-white p-3 text-xs leading-relaxed focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-950"
-        />
-      </section>
+      {/* Klavye Notu */}
+      {isViewer ? (
+        textNote.trim() && (
+          <section className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50/70 p-3 dark:border-stone-700 dark:bg-stone-900/50">
+            <h3 className="text-xs font-bold text-stone-800 dark:text-stone-200">
+              @{sharedNote?.username} — Kişisel Klavye Notu
+            </h3>
+            <p className="whitespace-pre-wrap text-xs leading-relaxed text-stone-700 dark:text-stone-300">
+              {textNote}
+            </p>
+          </section>
+        )
+      ) : (
+        <section className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50/70 p-3 dark:border-stone-700 dark:bg-stone-900/50">
+          <h3 className="text-xs font-bold text-stone-800 dark:text-stone-200">
+            Kişisel Klavye Notum (Sana Özel Kaydedilir)
+          </h3>
+          <textarea
+            rows={3}
+            value={textNote}
+            onChange={(e) => {
+              const val = e.target.value;
+              setTextNote(val);
+              schedulePersist(val, strokesRef.current, extraHeight);
+            }}
+            placeholder="Klavye ile kendine özel notlar, hatırlatmalar veya sorular yaz..."
+            className="w-full rounded-xl border border-stone-300 bg-white p-3 text-xs leading-relaxed focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-950"
+          />
+        </section>
+      )}
+
+      {/* Temizle Onay Penceresi */}
+      {confirmClearOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-sm space-y-3 rounded-2xl border border-stone-200 bg-white p-5 shadow-xl dark:border-stone-700 dark:bg-clinic-darkSurface">
+            <h3 className="flex items-center gap-2 text-sm font-bold text-rose-700 dark:text-rose-300">
+              <AlertTriangle className="h-4 w-4" />
+              Tüm Çizimleri Temizle?
+            </h3>
+            <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+              Bu sekmede yer alan <strong>{strokes.length} adet</strong> çizim ve fosforlu vurgu
+              temizlenecek. Emin misin?
+            </p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmClearOpen(false)}
+                className="rounded-xl border border-stone-300 px-3.5 py-1.5 text-xs font-semibold dark:border-stone-700"
+              >
+                Vazgeç
+              </button>
+              <button
+                type="button"
+                onClick={confirmClearStrokes}
+                className="rounded-xl bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700"
+              >
+                Evet, Temizle
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sınıfla Paylaş Onay Penceresi */}
+      {shareModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <form
+            onSubmit={confirmShareWithClass}
+            className="w-full max-w-md space-y-3 rounded-2xl border border-stone-200 bg-white p-5 shadow-xl dark:border-stone-700 dark:bg-clinic-darkSurface"
+          >
+            <h3 className="flex items-center gap-2 text-sm font-bold text-clinic-teal">
+              <Share2 className="h-4 w-4" />
+              Notunu Üstündekilerle Sınıfla Paylaş
+            </h3>
+
+            {!user ? (
+              <div className="space-y-3">
+                <p className="text-xs text-stone-600 dark:text-stone-300">
+                  Çizimli notunu sınıfla paylaşabilmek için önce hesabına giriş yapmalısın; anonim
+                  moddaki çizimler yalnızca kendi cihazında saklanır.
+                </p>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setShareModalOpen(false)}
+                    className="rounded-xl border border-stone-300 px-3.5 py-1.5 text-xs font-semibold dark:border-stone-700"
+                  >
+                    Kapat
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+                  Onayladığında <strong>@{user.username}</strong> kullanıcı adınla bu konudaki
+                  çizimlerin, fosforlu vurguların ve kişisel klavye notun{' '}
+                  <strong>Kullanıcı Notları</strong> sekmesinde arkadaşlarına açılır (yanlışlıkla
+                  paylaşılmaması için bu onay istenir).
+                </p>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-stone-600 dark:text-stone-300">
+                    Paylaşım Başlığı (İsteğe Bağlı)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={shareTitle}
+                    onChange={(e) => setShareTitle(e.target.value)}
+                    placeholder="Ör. Hızlı Tekrar Vurgularım ve Şemalar"
+                    className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-900"
+                  />
+                </div>
+
+                <ContentDisclaimerBox
+                  checked={shareDisclaimer}
+                  onChange={setShareDisclaimer}
+                  label="Paylaştığım notun ve çizimlerin telif hakkı, KVKK ve kişilik haklarını ihlal etmediğini; sorumluluğun bana ait olduğunu ve sınıf arkadaşlarımla paylaşılmasını onaylıyorum."
+                />
+
+                {shareNotice && (
+                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                    {shareNotice}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  {isShared ? (
+                    <button
+                      type="button"
+                      disabled={sharingBusy}
+                      onClick={handleUnshare}
+                      className="rounded-xl border border-rose-300 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-800 dark:text-rose-300"
+                    >
+                      Paylaşımı Kaldır
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShareModalOpen(false)}
+                      className="rounded-xl border border-stone-300 px-3.5 py-1.5 text-xs font-semibold dark:border-stone-700"
+                    >
+                      Vazgeç
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={sharingBusy || !shareDisclaimer}
+                      className="rounded-xl bg-clinic-teal px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      {sharingBusy
+                        ? 'Kaydediliyor...'
+                        : isShared
+                          ? 'Paylaşımı Güncelle'
+                          : 'Evet, Sınıfla Paylaş'}
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </form>
+        </div>
+      )}
     </div>
   );
 };

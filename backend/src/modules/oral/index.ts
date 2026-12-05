@@ -143,6 +143,7 @@ export function createOralRouter({ db }: ModuleContext): Router {
     const difficulty = typeof req.query.difficulty === 'string' ? req.query.difficulty : null;
     const examiner = typeof req.query.examiner === 'string' ? req.query.examiner.trim() : '';
     const studiedOnly = req.query.studiedOnly === 'true';
+    const difficultOnly = req.query.difficultOnly === 'true';
     const topicIdsRaw = typeof req.query.topicIds === 'string' ? req.query.topicIds : null;
 
     const clauses: string[] = ["t.kind = 'staj'"];
@@ -253,6 +254,7 @@ export function createOralRouter({ db }: ModuleContext): Router {
     const topicId = req.query.topic_id ? Number(req.query.topic_id) : null;
     const examiner = typeof req.query.examiner === 'string' ? req.query.examiner.trim() : '';
     const studiedOnly = req.query.studiedOnly === 'true';
+    const difficultOnly = req.query.difficultOnly === 'true';
     const topicIdsRaw = typeof req.query.topicIds === 'string' ? req.query.topicIds : null;
     const includeAll = req.query.includeAll === 'true';
     const userId = req.user?.id ?? -1;
@@ -308,7 +310,13 @@ export function createOralRouter({ db }: ModuleContext): Router {
       clauses.push('oq.examiner_surname LIKE ?');
       params.push(`%${examiner}%`);
     }
-    if (req.user && !includeAll) {
+    if (difficultOnly) {
+      if (!req.user) {
+        return res.json({ questions: [] });
+      }
+      clauses.push('r.oral_question_id IS NOT NULL AND (r.ease_factor < 2.1 OR r.interval_days <= 1)');
+    }
+    if (req.user && !includeAll && !difficultOnly) {
       clauses.push("(r.due_at IS NULL OR r.due_at <= datetime('now'))");
     }
 
@@ -391,6 +399,15 @@ export function createOralRouter({ db }: ModuleContext): Router {
           last_reviewed_at = datetime('now')
       `
       ).run(req.user.id, questionId, next.ease_factor, next.interval_days, next.repetitions, next.due_at);
+
+      db.prepare(
+        `
+        INSERT INTO study_activity_daily (user_id, activity_date, cards_reviewed, oral_reviewed, study_minutes)
+        VALUES (?, date('now'), 0, 1, 0)
+        ON CONFLICT(user_id, activity_date) DO UPDATE SET
+          oral_reviewed = oral_reviewed + 1
+      `
+      ).run(req.user.id);
     }
 
     res.json({ oral_question_id: questionId, review: next });

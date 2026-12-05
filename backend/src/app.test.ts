@@ -612,6 +612,17 @@ describe('Gelengi API entegrasyon testleri', () => {
       .send({ username: 'disardan_kayit', password: 'guclu-parola-123', kvkk_accepted: true });
     expect(blockedReg.status).toBe(403);
 
+    // Test modunda anonim kullanıcı içeriklere erişemez, giriş yapmış kullanıcı erişir
+    const anonTerms = await request(app).get('/api/curriculum/terms');
+    expect(anonTerms.status).toBe(401);
+    const anonDecks = await request(app).get('/api/flashcards/decks?term_id=4');
+    expect(anonDecks.status).toBe(401);
+
+    const authTerms = await request(app)
+      .get('/api/curriculum/terms')
+      .set('Authorization', `Bearer ${yeniAdminToken}`);
+    expect(authTerms.status).toBe(200);
+
     // Test modunu kapat ve oluşturulan test hesaplarını temizle
     await request(app)
       .patch('/api/admin/settings')
@@ -736,5 +747,104 @@ describe('Gelengi API entegrasyon testleri', () => {
       .send({ exam_start_date: '2026-12-30', exam_end_date: '2026-12-31' });
     expect(restoreExam.status).toBe(200);
     expect(restoreExam.body.term.exam_end_date).toBe('2026-12-31');
+
+    // Çizimli kişisel notu sınıfla paylaşma ve kaldırınca listeden düşme
+    const shareRes = await request(app)
+      .post('/api/notes/topics/1/personal/share')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ share_title: 'Apandisit Vurgulu Notlarım' });
+    expect(shareRes.status).toBe(200);
+    expect(shareRes.body.note.is_shared).toBe(1);
+
+    const sharedList = await request(app).get('/api/notes/topics/1/shared-notes');
+    expect(sharedList.status).toBe(200);
+    expect(
+      sharedList.body.notes.some(
+        (n: { username: string; share_title: string }) =>
+          n.username === 'demo_ogrenci' && n.share_title === 'Apandisit Vurgulu Notlarım'
+      )
+    ).toBe(true);
+
+    const unshareRes = await request(app)
+      .delete('/api/notes/topics/1/personal/share')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(unshareRes.status).toBe(200);
+
+    const sharedAfter = await request(app).get('/api/notes/topics/1/shared-notes');
+    expect(sharedAfter.status).toBe(200);
+    expect(
+      sharedAfter.body.notes.some((n: { username: string }) => n.username === 'demo_ogrenci')
+    ).toBe(false);
+
+    // Katkı liderlik tablosu
+    const lbRes = await request(app).get('/api/notes/leaderboard');
+    expect(lbRes.status).toBe(200);
+    expect(Array.isArray(lbRes.body.leaders)).toBe(true);
+    expect(lbRes.body.leaders.length).toBeGreaterThan(0);
+    expect(lbRes.body.leaders[0].username).toBeTruthy();
+    expect(lbRes.body.leaders[0].total_score).toBeGreaterThan(0);
+
+    // Global hızlı arama ve çevrimdışı paket
+    const globalSearch = await request(app).get('/api/curriculum/search?q=apandisit&termId=4');
+    expect(globalSearch.status).toBe(200);
+    expect(globalSearch.body.topics.length).toBeGreaterThan(0);
+
+    const offlinePack = await request(app).get('/api/curriculum/terms/4/offline-pack');
+    expect(offlinePack.status).toBe(200);
+    expect(offlinePack.body.topics.length).toBeGreaterThan(0);
+    expect(
+      offlinePack.body.topics.some((t: { id: number; summary: string }) => t.id === 1 && t.summary.length > 0)
+    ).toBe(true);
+
+    // Favoriler (bookmark) ekle / listele / çıkar
+    const bmOn = await request(app)
+      .post('/api/notes/bookmarks/toggle')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ item_type: 'topic', item_id: 1 });
+    expect(bmOn.status).toBe(200);
+    expect(bmOn.body.bookmarked).toBe(true);
+
+    const bmList = await request(app)
+      .get('/api/notes/bookmarks')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(bmList.status).toBe(200);
+    expect(bmList.body.ids.topic).toContain(1);
+
+    // Zorlandığım kartlar & sözlü soruları + 60 günlük aktivite / streak
+    await request(app)
+      .post('/api/flashcards/cards/1/review')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ quality: 1 });
+    const diffCards = await request(app)
+      .get('/api/flashcards/study?termId=4&difficultOnly=true')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(diffCards.status).toBe(200);
+    expect(diffCards.body.cards.some((c: { id: number }) => c.id === 1)).toBe(true);
+
+    const oralQ = db.prepare('SELECT id FROM oral_questions LIMIT 1').get() as { id: number } | undefined;
+    if (oralQ) {
+      await request(app)
+        .post(`/api/oral/questions/${oralQ.id}/review`)
+        .set('Authorization', `Bearer ${studentToken}`)
+        .send({ quality: 1 });
+      const diffOral = await request(app)
+        .get('/api/oral/study?term_id=4&difficultOnly=true')
+        .set('Authorization', `Bearer ${studentToken}`);
+      expect(diffOral.status).toBe(200);
+      expect(diffOral.body.questions.some((q: { id: number }) => q.id === oralQ.id)).toBe(true);
+    }
+
+    await request(app)
+      .post('/api/notes/activity/minutes')
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ minutes: 25 });
+
+    const activityRes = await request(app)
+      .get('/api/notes/activity')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(activityRes.status).toBe(200);
+    expect(activityRes.body.days.length).toBe(60);
+    expect(activityRes.body.streak_days).toBeGreaterThanOrEqual(1);
+    expect(activityRes.body.today_minutes).toBeGreaterThanOrEqual(25);
   });
 });

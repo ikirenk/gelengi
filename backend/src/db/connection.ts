@@ -63,5 +63,16 @@ export function openDatabase(dbPath: string): Database.Database {
     db.exec("ALTER TABLE oral_questions ADD COLUMN examiner_surname TEXT NOT NULL DEFAULT ''");
   }
 
+  const personalNoteCols = db.prepare('PRAGMA table_info(user_topic_notes)').all() as Array<{ name: string }>;
+  if (!personalNoteCols.some((c) => c.name === 'is_shared')) {
+    db.exec('ALTER TABLE user_topic_notes ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!personalNoteCols.some((c) => c.name === 'share_title')) {
+    db.exec("ALTER TABLE user_topic_notes ADD COLUMN share_title TEXT NOT NULL DEFAULT ''");
+  }
+  if (!personalNoteCols.some((c) => c.name === 'shared_at')) {
+    db.exec("ALTER TABLE user_topic_notes ADD COLUMN shared_at TEXT NOT NULL DEFAULT ''");
+  }
+
   return db;
 }

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Award,
   BarChart3,
   BookOpen,
   BrainCircuit,
@@ -7,18 +8,28 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  Download,
   Edit3,
   Flame,
   Mic,
   RotateCcw,
   Sparkles,
+  Star,
+  Trophy,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../api';
+import { MockExamModal } from '../components/MockExamModal';
 import {
   canUserModerateTerm,
+  getAnonActivityMap,
+  getAnonBookmarks,
   getAnonOralSm2Map,
   getAnonSm2Map,
   getAnonTopicProgress,
+  getOfflinePack,
+  saveOfflinePack,
+  type OfflinePack,
 } from '../storage';
 import type { Deck, OralQuestion, Term, TopicListItem, User } from '../types';
 
@@ -49,6 +60,46 @@ interface PlanDay {
   topics: TopicListItem[];
   flashQuota: number;
   oralQuota: number;
+}
+
+interface LeaderboardEntry {
+  id: number;
+  username: string;
+  extra_notes_count: number;
+  upvotes_received: number;
+  shared_notes_count: number;
+  approved_proposals_count: number;
+  verified_cards_count: number;
+  harvest_questions_count: number;
+  total_score: number;
+}
+
+const DAILY_QUOTES = [
+  'Bugün okuduğun tek bir sayfa yarın bir hastada hayat kurtarabilir.',
+  'Az ama düzenli tekrar, son gece sabahlamaktan her zaman üstündür.',
+  'Zor görünen konular ilk tekrarın ardından yerli yerine oturur.',
+  'Kendinle yarış; dünkü halinden bir adım önde olman yeter.',
+  'Bilgi paylaştıkça çoğalır; bir arkadaşının eksiğini kapatmak sana da kazandırır.',
+  'Klinik akıl yürütme küçük ayrıntıları fark etmekle başlar.',
+  'Bugün çözdüğün beş kart, sınav anında altın değerinde olabilir.',
+  'Büyük hedefler küçük ama aksatılmayan günlük adımlarla aşılır.',
+  'Hata yaptığın soru, sınavda doğru yapacağın sorudur.',
+  'Bir konuyu başkasına anlatabilecek kadar sadeleştirdiğinde gerçekten öğrenmişsindir.',
+  'İyi bir hekim önce meraklı bir öğrencidir.',
+  'Zaman daraldığında panik yerine plan yapmak kazanır.',
+  'Her yeni gün temiz bir başlangıç ve taze bir odak şansıdır.',
+  'Öğrendiğin her semptomun arkasında gerçek bir insan hikayesi vardır.',
+  'Dostlukla paylaşılan notlar uzun nöbetleri ve zor sınavları hafifletir.',
+  'İstikrarlı bir tempo, kısa süreli sprintlerden çok daha uzağa taşır.',
+];
+
+function getDailyQuote(now = new Date()): string {
+  if (now.getDay() === 1) {
+    return 'Umudun tatlı mavisi heryerde.';
+  }
+  const startOfYear = new Date(now.getFullYear(), 0, 0);
+  const dayOfYear = Math.floor((now.getTime() - startOfYear.getTime()) / 86400000);
+  return DAILY_QUOTES[Math.abs(dayOfYear) % DAILY_QUOTES.length];
 }
 
 function parseLocalDate(ymd: string): Date | null {
@@ -106,6 +157,26 @@ export const DashboardPage: React.FC<Props> = ({
   const [oralProgress, setOralProgress] = useState({ total: 0, reviewed: 0 });
   const [topicProgress, setTopicProgress] = useState({ total: 0, completed: 0 });
   const [syllabusTopics, setSyllabusTopics] = useState<TopicListItem[]>([]);
+  const [leaders, setLeaders] = useState<LeaderboardEntry[]>([]);
+
+  // 60 Günlük Çalışma Serisi & Isı Haritası
+  const [activity, setActivity] = useState<{
+    days: Array<{ date: string; total_actions: number; study_minutes: number }>;
+    streak_days: number;
+    total_reviews_60d: number;
+    total_minutes_60d: number;
+  }>({ days: [], streak_days: 0, total_reviews_60d: 0, total_minutes_60d: 0 });
+
+  // Çevrimdışı Paket, Deneme Sınavı & Favorilerim
+  const [offlinePackInfo, setOfflinePackInfo] = useState<{ count: number; generatedAt: string } | null>(null);
+  const [offlineBusy, setOfflineBusy] = useState(false);
+  const [mockExamOpen, setMockExamOpen] = useState(false);
+  const [favModalOpen, setFavModalOpen] = useState(false);
+  const [favorites, setFavorites] = useState<{
+    topics: Array<{ id: number; title: string; course_name?: string }>;
+    flashcards: Array<{ id: number; front: string; back: string; topic_id: number | null; deck_name?: string }>;
+    oral: Array<{ id: number; prompt: string; course_name?: string | null }>;
+  }>({ topics: [], flashcards: [], oral: [] });
 
   // Sınav Tarihi & Otomatik Çalışma Planı durumu
   const [officialExamStart, setOfficialExamStart] = useState('');
@@ -145,6 +216,12 @@ export const DashboardPage: React.FC<Props> = ({
     apiFetch<{ decks: Deck[] }>(`/api/flashcards/decks?term_id=${activeTerm.id}`)
       .then((d) => {
         if (!cancelled) setDecks(d.decks);
+      })
+      .catch(() => undefined);
+
+    apiFetch<{ leaders: LeaderboardEntry[] }>('/api/notes/leaderboard')
+      .then((d) => {
+        if (!cancelled) setLeaders(d.leaders);
       })
       .catch(() => undefined);
 
@@ -205,6 +282,120 @@ export const DashboardPage: React.FC<Props> = ({
       cancelled = true;
     };
   }, [user, activeTerm?.id, activeTerm?.kind]);
+
+  const loadActivityData = () => {
+    if (user) {
+      apiFetch<{
+        days: Array<{ date: string; total_actions: number; study_minutes: number }>;
+        streak_days: number;
+        total_reviews_60d: number;
+        total_minutes_60d: number;
+      }>('/api/notes/activity')
+        .then((res) => setActivity(res))
+        .catch(() => undefined);
+      return;
+    }
+    const map = getAnonActivityMap();
+    const now = new Date();
+    const days: Array<{ date: string; total_actions: number; study_minutes: number }> = [];
+    let totalRev = 0;
+    let totalMins = 0;
+    for (let offset = -59; offset <= 0; offset++) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      const key = `${y}-${m}-${day}`;
+      const r = map[key];
+      const acts = (r?.cards_reviewed || 0) + (r?.oral_reviewed || 0);
+      const mins = r?.study_minutes || 0;
+      totalRev += acts;
+      totalMins += mins;
+      days.push({ date: key, total_actions: acts, study_minutes: mins });
+    }
+    const isAct = (item: { total_actions: number; study_minutes: number }) =>
+      item.total_actions > 0 || item.study_minutes > 0;
+    let streak = 0;
+    let idx = days.length - 1;
+    if (!isAct(days[idx]) && idx > 0) idx -= 1;
+    while (idx >= 0 && isAct(days[idx])) {
+      streak += 1;
+      idx -= 1;
+    }
+    setActivity({
+      days,
+      streak_days: streak,
+      total_reviews_60d: totalRev,
+      total_minutes_60d: totalMins,
+    });
+  };
+
+  useEffect(() => {
+    loadActivityData();
+    const onChanged = () => loadActivityData();
+    window.addEventListener('gelengi:activity-changed', onChanged);
+    return () => window.removeEventListener('gelengi:activity-changed', onChanged);
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!activeTerm) {
+      setOfflinePackInfo(null);
+      return;
+    }
+    const cached = getOfflinePack(activeTerm.id);
+    if (cached) {
+      setOfflinePackInfo({ count: cached.topics.length, generatedAt: cached.generated_at });
+    } else {
+      setOfflinePackInfo(null);
+    }
+  }, [activeTerm?.id]);
+
+  const downloadOfflinePack = async () => {
+    if (!activeTerm) return;
+    setOfflineBusy(true);
+    try {
+      const pack = await apiFetch<OfflinePack>(`/api/curriculum/terms/${activeTerm.id}/offline-pack`);
+      saveOfflinePack(activeTerm.id, pack);
+      setOfflinePackInfo({ count: pack.topics.length, generatedAt: pack.generated_at });
+    } finally {
+      setOfflineBusy(false);
+    }
+  };
+
+  const openFavoritesModal = () => {
+    setFavModalOpen(true);
+    if (user) {
+      apiFetch<{
+        topics: Array<{ id: number; title: string; course_name?: string }>;
+        flashcards: Array<{ id: number; front: string; back: string; topic_id: number | null; deck_name?: string }>;
+        oral: Array<{ id: number; prompt: string; course_name?: string | null }>;
+      }>('/api/notes/bookmarks')
+        .then((res) =>
+          setFavorites({
+            topics: res.topics,
+            flashcards: res.flashcards,
+            oral: res.oral,
+          })
+        )
+        .catch(() => undefined);
+    } else {
+      const bm = getAnonBookmarks();
+      const matchedTopics = syllabusTopics.filter((t) => bm.topic.includes(t.id));
+      setFavorites({
+        topics: matchedTopics.map((t) => ({ id: t.id, title: t.title })),
+        flashcards: bm.flashcard.map((id) => ({
+          id,
+          front: `Yıldızlı Flashcard #${id}`,
+          back: 'İncelemek için Flashcard sekmesini açabilirsin.',
+          topic_id: null,
+        })),
+        oral: bm.oral.map((id) => ({
+          id,
+          prompt: `Yıldızlı Sözlü Sorusu #${id}`,
+        })),
+      });
+    }
+  };
 
   const totalDue = decks.reduce((acc, d) => acc + (d.due_count || 0), 0);
   const totalUnverified = decks.reduce((acc, d) => acc + (d.unverified_count || 0), 0);
@@ -438,6 +629,7 @@ export const DashboardPage: React.FC<Props> = ({
   ]);
 
   const todayPlan = studyPlan?.days[0] || null;
+  const dailyQuote = useMemo(() => getDailyQuote(), []);
 
   return (
     <div className="space-y-6">
@@ -463,6 +655,9 @@ export const DashboardPage: React.FC<Props> = ({
                 ? 'İlerlemen hesabınla eşitleniyor. Yalnızca seçtiğin dönem/stajın içeriklerini görüyorsun.'
                 : 'Anonim moddasın. İlerlemen bu cihazda tutulur; üstteki menüden dönem/staj seçebilir veya hesap açabilirsin.'}
             </p>
+            <p className="mt-2 text-xs italic text-clinic-teal dark:text-emerald-300">
+              &ldquo;{dailyQuote}&rdquo;
+            </p>
           </div>
           <div className="flex flex-wrap gap-2">
             <button
@@ -481,6 +676,38 @@ export const DashboardPage: React.FC<Props> = ({
               >
                 <Mic className="h-4 w-4" />
                 Sözlü Simülatörü
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={openFavoritesModal}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+            >
+              <Star className="h-3.5 w-3.5 text-amber-500" />
+              Favorilerim
+            </button>
+            <button
+              type="button"
+              onClick={() => setMockExamOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:border-clinic-teal dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+            >
+              <Award className="h-3.5 w-3.5 text-clinic-amber" />
+              Süreli Deneme
+            </button>
+            {activeTerm && (
+              <button
+                type="button"
+                disabled={offlineBusy}
+                onClick={downloadOfflinePack}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:border-clinic-teal disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+                title="Bu dönemin tüm konu ve sözlü özetlerini çevrimdışı okumak için cihaza indir"
+              >
+                <Download className="h-3.5 w-3.5 text-clinic-teal" />
+                {offlineBusy
+                  ? 'İndiriliyor...'
+                  : offlinePackInfo
+                    ? `Çevrimdışı Hazır (${offlinePackInfo.count} konu)`
+                    : 'Çevrimdışı Paket'}
               </button>
             )}
           </div>
@@ -899,6 +1126,217 @@ export const DashboardPage: React.FC<Props> = ({
           </button>
         </div>
       </section>
+
+      {/* Çalışma Serisi ve 60 Günlük Isı Haritası */}
+      <section className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-base font-bold">
+            <Flame className="h-5 w-5 text-clinic-amber" />
+            Çalışma Serisi &amp; 60 Günlük Isı Haritası
+          </h2>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="rounded-lg bg-amber-100 px-2.5 py-1 font-extrabold text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+              {activity.streak_days} gün seri
+            </span>
+            <span className="text-[11px] text-stone-500">
+              60 günde <strong>{activity.total_reviews_60d}</strong> tekrar ·{' '}
+              <strong>{activity.total_minutes_60d}</strong> dk odak
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-[repeat(15,minmax(0,1fr))] gap-1 sm:grid-cols-[repeat(20,minmax(0,1fr))] md:grid-cols-[repeat(30,minmax(0,1fr))]">
+          {activity.days.map((d) => {
+            const score = d.total_actions + (d.study_minutes > 0 ? Math.ceil(d.study_minutes / 10) : 0);
+            const cellColor =
+              score === 0
+                ? 'bg-stone-100 dark:bg-stone-800'
+                : score <= 4
+                  ? 'bg-emerald-200 dark:bg-emerald-900'
+                  : score <= 14
+                    ? 'bg-emerald-400 dark:bg-emerald-700'
+                    : 'bg-clinic-teal dark:bg-emerald-500';
+            return (
+              <div
+                key={d.date}
+                title={`${d.date}: ${d.total_actions} tekrar, ${d.study_minutes} dk`}
+                className={`h-3.5 w-full rounded-xs ${cellColor}`}
+              />
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Katkı Liderlik Tablosu */}
+      <section className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-clinic-darkSurface">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-base font-bold">
+            <Trophy className="h-5 w-5 text-clinic-amber" />
+            Katkı Liderlik Tablosu
+          </h2>
+          <span className="text-[11px] text-stone-500">
+            Onaylı özet (+15), çizimli paylaşım (+10), ek not (+5), soru (+4), kart kontrol (+3)
+          </span>
+        </div>
+
+        {leaders.length === 0 ? (
+          <p className="text-xs text-stone-500">
+            Henüz kayıtlı kullanıcı katkısı yok. Not paylaşarak veya soru ekleyerek ilk sıraya yerleşebilirsin!
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {leaders.map((entry, idx) => {
+              const rankBadge =
+                idx === 0
+                  ? 'bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-200'
+                  : idx === 1
+                    ? 'bg-stone-200 text-stone-800 dark:bg-stone-700 dark:text-stone-100'
+                    : idx === 2
+                      ? 'bg-orange-100 text-orange-900 dark:bg-orange-950/60 dark:text-orange-200'
+                      : 'bg-stone-100 text-stone-600 dark:bg-stone-800 dark:text-stone-300';
+              return (
+                <div
+                  key={entry.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 px-3.5 py-2.5 text-xs dark:border-stone-800"
+                >
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span
+                      className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-extrabold ${rankBadge}`}
+                    >
+                      {idx + 1}
+                    </span>
+                    <span className="font-bold text-stone-900 dark:text-stone-100">
+                      @{entry.username}
+                    </span>
+                    <span className="text-[11px] text-stone-500">
+                      {[
+                        entry.extra_notes_count > 0 && `${entry.extra_notes_count} ek not`,
+                        entry.shared_notes_count > 0 && `${entry.shared_notes_count} çizimli not`,
+                        entry.approved_proposals_count > 0 &&
+                          `${entry.approved_proposals_count} onaylı öneri`,
+                        entry.verified_cards_count > 0 && `${entry.verified_cards_count} kontrol`,
+                        entry.harvest_questions_count > 0 && `${entry.harvest_questions_count} soru`,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </div>
+                  <span className="rounded-lg bg-emerald-50 px-2.5 py-1 font-extrabold text-clinic-teal dark:bg-emerald-950/50 dark:text-emerald-300">
+                    {entry.total_score} puan
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <MockExamModal
+        open={mockExamOpen}
+        onClose={() => setMockExamOpen(false)}
+        activeTerm={activeTerm}
+        onOpenTopic={onOpenTopic}
+      />
+
+      {favModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/55 p-4">
+          <div className="my-4 w-full max-w-xl rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-stone-700 dark:bg-clinic-darkSurface">
+            <div className="mb-4 flex items-center justify-between border-b border-stone-200 pb-3 dark:border-stone-800">
+              <h2 className="flex items-center gap-2 text-base font-bold">
+                <Star className="h-4 w-4 text-amber-500" fill="currentColor" />
+                Favorilerim (Yıldızlı Konular, Kartlar &amp; Sözlüler)
+              </h2>
+              <button
+                type="button"
+                onClick={() => setFavModalOpen(false)}
+                className="rounded-lg p-1 text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="max-h-[60vh] space-y-4 overflow-y-auto pr-1 text-xs">
+              {favorites.topics.length === 0 &&
+              favorites.flashcards.length === 0 &&
+              favorites.oral.length === 0 ? (
+                <p className="py-6 text-center text-stone-500">
+                  Henüz yıldızladığın bir konu, flashcard veya sözlü sorusu yok. İlgili kartların üzerindeki ⭐ ikonuna basarak ekleyebilirsin.
+                </p>
+              ) : (
+                <>
+                  {favorites.topics.length > 0 && (
+                    <div>
+                      <h3 className="mb-1.5 font-bold text-clinic-teal">Konular ({favorites.topics.length})</h3>
+                      <div className="space-y-1.5">
+                        {favorites.topics.map((t) => (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => {
+                              onOpenTopic(t.id);
+                              setFavModalOpen(false);
+                            }}
+                            className="flex w-full items-center justify-between rounded-xl border border-stone-200 px-3 py-2 text-left font-semibold hover:border-clinic-teal dark:border-stone-800"
+                          >
+                            <span>{t.title}</span>
+                            {t.course_name && <span className="text-[11px] text-stone-500">{t.course_name}</span>}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {favorites.flashcards.length > 0 && (
+                    <div>
+                      <h3 className="mb-1.5 font-bold text-clinic-amber">
+                        Flashcardlar ({favorites.flashcards.length})
+                      </h3>
+                      <div className="space-y-1.5">
+                        {favorites.flashcards.map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => {
+                              if (f.topic_id) onOpenTopic(f.topic_id);
+                              else onNavigate('flashcards');
+                              setFavModalOpen(false);
+                            }}
+                            className="block w-full rounded-xl border border-stone-200 px-3 py-2 text-left hover:border-clinic-teal dark:border-stone-800"
+                          >
+                            <div className="font-semibold">{f.front}</div>
+                            <div className="mt-0.5 text-emerald-700 dark:text-emerald-300">{f.back}</div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {favorites.oral.length > 0 && (
+                    <div>
+                      <h3 className="mb-1.5 font-bold text-sky-600">
+                        Sözlü Soruları ({favorites.oral.length})
+                      </h3>
+                      <div className="space-y-1.5">
+                        {favorites.oral.map((o) => (
+                          <button
+                            key={o.id}
+                            type="button"
+                            onClick={() => {
+                              onNavigate('oral');
+                              setFavModalOpen(false);
+                            }}
+                            className="block w-full rounded-xl border border-stone-200 px-3 py-2 text-left font-semibold hover:border-clinic-teal dark:border-stone-800"
+                          >
+                            {o.prompt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

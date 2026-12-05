@@ -412,6 +412,7 @@ export function createFlashcardsRouter({ db }: ModuleContext): Router {
     const termId = req.query.termId ? Number(req.query.termId) : null;
     const highYieldOnly = req.query.highYield === 'true';
     const studiedOnly = req.query.studiedOnly === 'true';
+    const difficultOnly = req.query.difficultOnly === 'true';
     const includeAll = req.query.includeAll === 'true';
     const shouldShuffle =
       req.query.shuffle === 'true' || Boolean(termId && !Number.isNaN(termId)) || studiedOnly;
@@ -473,7 +474,14 @@ export function createFlashcardsRouter({ db }: ModuleContext): Router {
       whereParams.push(...ids);
     }
 
-    if (req.user && !includeAll) {
+    if (difficultOnly) {
+      if (!req.user) {
+        return res.json({ cards: [], total_matching: 0, has_more: false });
+      }
+      clauses.push('r.flashcard_id IS NOT NULL AND (r.ease_factor < 2.1 OR r.interval_days <= 1)');
+    }
+
+    if (req.user && !includeAll && !difficultOnly) {
       clauses.push("(r.due_at IS NULL OR r.due_at <= datetime('now'))");
     }
 
@@ -567,6 +575,15 @@ export function createFlashcardsRouter({ db }: ModuleContext): Router {
           last_reviewed_at = datetime('now')
       `
       ).run(req.user.id, cardId, next.ease_factor, next.interval_days, next.repetitions, next.due_at);
+
+      db.prepare(
+        `
+        INSERT INTO study_activity_daily (user_id, activity_date, cards_reviewed, oral_reviewed, study_minutes)
+        VALUES (?, date('now'), 1, 0, 0)
+        ON CONFLICT(user_id, activity_date) DO UPDATE SET
+          cards_reviewed = cards_reviewed + 1
+      `
+      ).run(req.user.id);
     }
 
     res.json({ flashcard_id: cardId, review: next });
