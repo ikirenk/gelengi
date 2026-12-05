@@ -85,7 +85,7 @@ export function createApp(config: AppConfig, customDb?: Database.Database): AppI
     app.use(
       express.static(frontendDist, {
         setHeaders(res, filePath) {
-          if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
+          if (filePath.endsWith('sw.js') || filePath.endsWith('index.html') || filePath.endsWith('manifest.webmanifest')) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           }
         },

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'gelengi-v2';
+const CACHE_NAME = 'gelengi-v3';
 const APP_SHELL = ['/manifest.webmanifest', '/logo.svg', '/icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {
