@@ -293,59 +293,60 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
 
         <div className="pt-4">
           {tab === 'ozet' && (
-            <div>
+            <PersonalScratchpad topicId={topic.id} tabKey="ozet" user={user}>
               <MarkdownBlock content={topic.summary} />
-              <PersonalScratchpad topicId={topic.id} user={user} />
-            </div>
+            </PersonalScratchpad>
           )}
 
           {tab === 'super' && (
-            <div className="space-y-4">
-              <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
-                <MarkdownBlock content={topic.super_summary} />
-              </div>
-              {topic.high_yield_traps && (
-                <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30">
-                  <h3 className="mb-1 text-xs font-bold uppercase tracking-wide text-rose-800 dark:text-rose-300">
-                    Sınav Tuzakları
-                  </h3>
-                  <MarkdownBlock content={topic.high_yield_traps} />
+            <PersonalScratchpad topicId={topic.id} tabKey="super" user={user}>
+              <div className="space-y-4">
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                  <MarkdownBlock content={topic.super_summary} />
                 </div>
-              )}
-              <PersonalScratchpad topicId={topic.id} user={user} />
-            </div>
+                {topic.high_yield_traps && (
+                  <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30">
+                    <h3 className="mb-1 text-xs font-bold uppercase tracking-wide text-rose-800 dark:text-rose-300">
+                      Sınav Tuzakları
+                    </h3>
+                    <MarkdownBlock content={topic.high_yield_traps} />
+                  </div>
+                )}
+              </div>
+            </PersonalScratchpad>
           )}
 
           {tab === 'sozlu' && isStaj && (
-            <div className="space-y-4">
-              <div className="rounded-xl border border-stone-200 p-4 dark:border-stone-700">
-                <div className="mb-2 flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-clinic-teal">Sözlü Özeti</h3>
-                  <button
-                    type="button"
-                    onClick={() => openProposalModal('oral_summary')}
-                    className="text-xs font-semibold text-clinic-teal hover:underline"
-                  >
-                    Düzenleme Öner
-                  </button>
+            <PersonalScratchpad topicId={topic.id} tabKey="sozlu" user={user}>
+              <div className="space-y-4">
+                <div className="rounded-xl border border-stone-200 p-4 dark:border-stone-700">
+                  <div className="mb-2 flex items-center justify-between">
+                    <h3 className="text-sm font-bold text-clinic-teal">Sözlü Özeti</h3>
+                    <button
+                      type="button"
+                      onClick={() => openProposalModal('oral_summary')}
+                      className="text-xs font-semibold text-clinic-teal hover:underline"
+                    >
+                      Düzenleme Öner
+                    </button>
+                  </div>
+                  <MarkdownBlock content={topic.oral_summary || 'Henüz sözlü özeti eklenmemiş.'} />
                 </div>
-                <MarkdownBlock content={topic.oral_summary || 'Henüz sözlü özeti eklenmemiş.'} />
-              </div>
-              <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
-                <div className="mb-2 flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-amber-800 dark:text-amber-300">Sözlü Süper Özeti</h3>
-                  <button
-                    type="button"
-                    onClick={() => openProposalModal('oral_super_summary')}
-                    className="text-xs font-semibold text-amber-800 hover:underline dark:text-amber-300"
-                  >
-                    Düzenleme Öner
-                  </button>
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                  <div className="mb-2 flex items-center justify-between">
+                    <h3 className="text-sm font-bold text-amber-800 dark:text-amber-300">Sözlü Süper Özeti</h3>
+                    <button
+                      type="button"
+                      onClick={() => openProposalModal('oral_super_summary')}
+                      className="text-xs font-semibold text-amber-800 hover:underline dark:text-amber-300"
+                    >
+                      Düzenleme Öner
+                    </button>
+                  </div>
+                  <MarkdownBlock content={topic.oral_super_summary || 'Henüz sözlü süper özeti eklenmemiş.'} />
                 </div>
-                <MarkdownBlock content={topic.oral_super_summary || 'Henüz sözlü süper özeti eklenmemiş.'} />
               </div>
-              <PersonalScratchpad topicId={topic.id} user={user} />
-            </div>
+            </PersonalScratchpad>
           )}
 
           {tab === 'ek' && (
