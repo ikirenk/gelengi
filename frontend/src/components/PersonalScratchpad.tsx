@@ -1300,6 +1300,9 @@ export const PersonalScratchpad: React.FC<Props> = ({
       .print-wrap { width: ${LOGICAL_WIDTH}px; max-width: 100%; margin: 12px auto; }
       .sheet-box { position: relative; width: ${LOGICAL_WIDTH}px; min-height: ${exportHeight}px; background: #ffffff; }
       .stroke-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
+      .sheet-box table { border-collapse: collapse; width: 100%; font-size: 12px; }
+      .sheet-box th, .sheet-box td { border: 1px solid #d6d3d1; padding: 5px 8px; text-align: left; vertical-align: top; }
+      .sheet-box th { background: #f5f5f4; font-weight: 700; }
     </style>
   </head>
   <body>
