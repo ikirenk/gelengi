@@ -3,9 +3,19 @@
 @tailwind utilities;
 
 @layer base {
+  html {
+    background-color: #faf8f4;
+  }
+  html.dark {
+    background-color: #141312;
+  }
   body {
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
   }
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
 }
 
 .safe-bottom {

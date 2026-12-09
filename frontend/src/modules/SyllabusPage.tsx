@@ -63,6 +63,10 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
   const [qrPrefs, setQrPrefs] = useState(() => getQrReminderPrefs());
   const [showCsvImport, setShowCsvImport] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [notifPerm, setNotifPerm] = useState<string>(() =>
+    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
+  );
+  const [notifFeedback, setNotifFeedback] = useState('');
 
   // Moderatör / Admin Ders Programı Değişiklik Menüsü
   const [scheduleTopic, setScheduleTopic] = useState<TopicListItem | null>(null);
@@ -103,13 +107,36 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
     return () => clearTimeout(timer);
   }, [activeTerm?.id, user, searchQuery]);
 
+  useEffect(() => {
+    const onTopicUpdated = () => {
+      setAnonProgress(getAnonTopicProgress());
+      loadSyllabus(searchQuery).catch(() => undefined);
+    };
+    window.addEventListener('gelengi:topic-updated', onTopicUpdated);
+    return () => window.removeEventListener('gelengi:topic-updated', onTopicUpdated);
+  }, [activeTerm?.id, user, searchQuery]);
+
   const effectiveTopics = useMemo(() => {
+    const statusRank: Record<TopicStatus, number> = {
+      not_started: 0,
+      studying: 1,
+      needs_review: 2,
+      completed: 3,
+    };
     return topics
       .filter((t) => courseFilter === 'all' || t.course_id === courseFilter)
-      .map((t) => ({
-        ...t,
-        effectiveStatus: user ? t.progress_status : anonProgress[t.id] || 'not_started',
-      }));
+      .map((t) => {
+        if (user) {
+          return { ...t, effectiveStatus: t.progress_status };
+        }
+        const ids = t.sibling_topic_ids?.length ? t.sibling_topic_ids : [t.id];
+        let best: TopicStatus = anonProgress[t.id] || 'not_started';
+        for (const sid of ids) {
+          const st = anonProgress[sid] || 'not_started';
+          if (statusRank[st] > statusRank[best]) best = st;
+        }
+        return { ...t, effectiveStatus: best };
+      });
   }, [topics, courseFilter, user, anonProgress]);
 
   const courseMap = useMemo(() => {
@@ -236,6 +263,7 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
         }),
       });
       await loadSyllabus();
+      window.dispatchEvent(new Event('gelengi:syllabus-updated'));
       setSchedModalOpen(false);
     } catch (err) {
       setSchedMsg(err instanceof Error ? err.message : 'Güncellenemedi.');
@@ -254,6 +282,7 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
         body: JSON.stringify({ topic_a_id: scheduleTopic.id, topic_b_id: targetId }),
       });
       await loadSyllabus();
+      window.dispatchEvent(new Event('gelengi:syllabus-updated'));
       setSchedModalOpen(false);
     } catch (err) {
       setSchedMsg(err instanceof Error ? err.message : 'Saatler takas edilemedi.');
@@ -284,6 +313,7 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
         }),
       });
       await loadSyllabus();
+      window.dispatchEvent(new Event('gelengi:syllabus-updated'));
       setSchedModalOpen(false);
     } catch (err) {
       setSchedMsg(err instanceof Error ? err.message : 'Ders eklenemedi.');
@@ -293,14 +323,20 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
   };
 
   const updateStatus = async (topicId: number, status: TopicStatus) => {
+    const target = topics.find((t) => t.id === topicId);
+    const idsToSync = target?.sibling_topic_ids?.length ? target.sibling_topic_ids : [topicId];
     if (user) {
       await apiFetch(`/api/curriculum/topics/${topicId}/progress`, {
         method: 'PUT',
         body: JSON.stringify({ status }),
       });
-      setTopics((prev) => prev.map((t) => (t.id === topicId ? { ...t, progress_status: status } : t)));
+      setTopics((prev) =>
+        prev.map((t) => (idsToSync.includes(t.id) ? { ...t, progress_status: status } : t))
+      );
     } else {
-      setAnonTopicProgress(topicId, status);
+      for (const id of idsToSync) {
+        setAnonTopicProgress(id, status);
+      }
       setAnonProgress(getAnonTopicProgress());
     }
   };
@@ -311,8 +347,31 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
   };
 
   const requestBrowserNotif = async () => {
-    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-      await Notification.requestPermission();
+    setNotifFeedback('');
+    if (typeof Notification === 'undefined') {
+      const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+      setNotifPerm('unsupported');
+      setNotifFeedback(
+        isIos
+          ? "iPhone'da sistem bildirimi için Safari Paylaş menüsünden 'Ana Ekrana Ekle' ile PWA yüklemelisin; uygulama içi QR banner yine çalışır."
+          : 'Bu tarayıcı masaüstü bildirimi desteklemiyor; uygulama içi QR uyarısı aktif kalır.'
+      );
+      window.dispatchEvent(new Event('gelengi:qr-test'));
+      return;
+    }
+
+    let perm = Notification.permission;
+    if (perm === 'default') {
+      perm = await Notification.requestPermission();
+    }
+    setNotifPerm(perm);
+
+    if (perm === 'denied') {
+      setNotifFeedback(
+        'Tarayıcı bildirimi engelli. Site ayarlarından (kilit ikonu -> Bildirimler) izin verebilirsin; uygulama içi QR uyarısı üstte gösterildi.'
+      );
+    } else if (perm === 'granted') {
+      setNotifFeedback('Bildirim izni açık ve test bildirimi gönderildi.');
     }
     window.dispatchEvent(new Event('gelengi:qr-test'));
   };
@@ -357,46 +416,69 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
           defaultTermId={activeTerm.id}
           onImported={() => {
             loadSyllabus().catch(() => undefined);
+            window.dispatchEvent(new Event('gelengi:syllabus-updated'));
           }}
         />
       )}
 
       {/* QR Yoklama Hatırlatma Ayarları */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white px-4 py-3 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="inline-flex items-center gap-1.5 font-bold text-clinic-amber">
-            <QrCode className="h-4 w-4" />
-            Yoklama QR Hatırlatıcısı
-          </span>
-          <label className="inline-flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={qrPrefs.enabled}
-              onChange={(e) => updateQrPrefs({ ...qrPrefs, enabled: e.target.checked })}
-              className="accent-clinic-teal"
-            />
-            <span>Aktif</span>
-          </label>
-          <select
-            value={qrPrefs.leadMinutes}
-            onChange={(e) => updateQrPrefs({ ...qrPrefs, leadMinutes: Number(e.target.value) })}
-            className="rounded-lg border border-stone-300 bg-white px-2 py-1 dark:border-stone-700 dark:bg-stone-900"
-          >
-            <option value={0}>Ders saatinde uyar</option>
-            <option value={5}>5 dk önce uyar</option>
-            <option value={10}>10 dk önce uyar</option>
-            <option value={15}>15 dk önce uyar</option>
-          </select>
-        </div>
+      <div className="space-y-2 rounded-2xl border border-stone-200 bg-white px-4 py-3 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="inline-flex items-center gap-1.5 font-bold text-clinic-amber">
+              <QrCode className="h-4 w-4" />
+              Yoklama QR Hatırlatıcısı
+            </span>
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={qrPrefs.enabled}
+                onChange={(e) => updateQrPrefs({ ...qrPrefs, enabled: e.target.checked })}
+                className="accent-clinic-teal"
+              />
+              <span>Aktif</span>
+            </label>
+            <select
+              value={qrPrefs.leadMinutes}
+              onChange={(e) => updateQrPrefs({ ...qrPrefs, leadMinutes: Number(e.target.value) })}
+              className="rounded-lg border border-stone-300 bg-white px-2 py-1 dark:border-stone-700 dark:bg-stone-900"
+            >
+              <option value={0}>Ders saatinde uyar</option>
+              <option value={5}>5 dk önce uyar</option>
+              <option value={10}>10 dk önce uyar</option>
+              <option value={15}>15 dk önce uyar</option>
+            </select>
+            <span
+              className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                notifPerm === 'granted'
+                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                  : notifPerm === 'denied'
+                    ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                    : 'bg-stone-100 text-stone-600 dark:bg-stone-800 dark:text-stone-300'
+              }`}
+            >
+              {notifPerm === 'granted'
+                ? 'Bildirim: Açık ✓'
+                : notifPerm === 'denied'
+                  ? 'Bildirim: Engelli'
+                  : notifPerm === 'unsupported'
+                    ? 'Yalnız Uygulama İçi'
+                    : 'İzin Bekleniyor'}
+            </span>
+          </div>
 
-        <button
-          type="button"
-          onClick={requestBrowserNotif}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3 py-1.5 font-semibold hover:bg-stone-50 dark:border-stone-700 dark:hover:bg-stone-800"
-        >
-          <Bell className="h-3.5 w-3.5 text-clinic-teal" />
-          Bildirim İzni / Test Hatırlatması
-        </button>
+          <button
+            type="button"
+            onClick={requestBrowserNotif}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3 py-1.5 font-semibold hover:bg-stone-50 dark:border-stone-700 dark:hover:bg-stone-800"
+          >
+            <Bell className="h-3.5 w-3.5 text-clinic-teal" />
+            Bildirim İzni / Test Hatırlatması
+          </button>
+        </div>
+        {notifFeedback && (
+          <p className="text-[11px] font-medium text-clinic-teal dark:text-emerald-300">{notifFeedback}</p>
+        )}
       </div>
 
       {/* Ders Filtreleri + Özet Arama + İlerleme Çubuğu */}
@@ -482,7 +564,7 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
                   >
                     <button
                       type="button"
-                      onClick={() => onOpenTopic(t.id)}
+                      onClick={() => onOpenTopic(t.canonical_topic_id ?? t.id)}
                       className="group flex flex-1 flex-col text-left"
                     >
                       <div className="flex flex-wrap items-center gap-2 text-xs">

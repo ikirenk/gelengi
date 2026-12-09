@@ -51,6 +51,8 @@ export interface TopicListItem {
   is_high_yield: number;
   updated_at: string;
   progress_status: TopicStatus;
+  canonical_topic_id?: number;
+  sibling_topic_ids?: number[];
 }
 
 export interface TopicDetail extends TopicListItem {

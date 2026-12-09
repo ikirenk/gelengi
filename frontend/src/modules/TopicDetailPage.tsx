@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  BookmarkCheck,
   CheckCircle2,
   Columns2,
   Edit3,
@@ -19,23 +20,29 @@ import {
   Upload,
   WifiOff,
   X,
+  Zap,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { CardOriginBadge } from '../components/CardOriginBadge';
 import { ContentDisclaimerBox } from '../components/LegalNoticeModal';
 import { ClozeProvider, MarkdownBlock } from '../components/MarkdownBlock';
 import { PersonalScratchpad } from '../components/PersonalScratchpad';
+import { RsvpReaderModal } from '../components/RsvpReaderModal';
 import {
   canUserModerateTerm,
+  clearTopicScrollProgress,
   getAnonBookmarks,
   getAnonTopicProgress,
   getOfflineTopic,
+  getTopicReadingProgress,
   recordAnonActivity,
   recordAnonMistake,
+  saveTopicScrollProgress,
   setAnonOralSm2State,
   setAnonSm2State,
   setAnonTopicProgress,
   toggleAnonBookmark,
+  type NoteReadingTab,
 } from '../storage';
 import type {
   AudioRecording,
@@ -52,10 +59,21 @@ import type {
 interface Props {
   topicId: number;
   user: User | null;
+  backLabel?: string;
   onBack: () => void;
 }
 
 type TopicTab = 'ozet' | 'super' | 'sozlu' | 'ek' | 'ses' | 'kartlar';
+
+function isNoteReadingTab(t: TopicTab): t is NoteReadingTab {
+  return t === 'ozet' || t === 'super' || t === 'sozlu';
+}
+
+const NOTE_TAB_LABELS: Record<NoteReadingTab, string> = {
+  ozet: 'Detaylı Özet',
+  super: 'Normal / Hızlı Özet',
+  sozlu: 'Sözlü Özet / High-Yield',
+};
 
 const CATEGORY_LABELS: Record<ExtraNote['category'], string> = {
   hoca_ipucu: 'Hoca İpucu',
@@ -64,7 +82,12 @@ const CATEGORY_LABELS: Record<ExtraNote['category'], string> = {
   ek_not: 'Ek Not',
 };
 
-export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
+export const TopicDetailPage: React.FC<Props> = ({
+  topicId,
+  user,
+  backLabel = 'Ders Programına Dön',
+  onBack,
+}) => {
   const [topic, setTopic] = useState<TopicDetail | null>(null);
   const [flashcards, setFlashcards] = useState<Flashcard[]>([]);
   const [extraNotes, setExtraNotes] = useState<ExtraNote[]>([]);
@@ -81,6 +104,13 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
   const [clozeMode, setClozeMode] = useState(false);
   const [clozeRevealSignal, setClozeRevealSignal] = useState(0);
   const [clozeHideSignal, setClozeHideSignal] = useState(0);
+
+  // RSVP Hızlı Okuma ve Okurken Kaldığın Yeri Hatırlama
+  const [rsvpOpen, setRsvpOpen] = useState(false);
+  const [rsvpSavedPct, setRsvpSavedPct] = useState<number | null>(null);
+  const [resumedBanner, setResumedBanner] = useState<{ pct: number; tab: NoteReadingTab } | null>(null);
+  const restoredTopicRef = useRef<number | null>(null);
+  const restoringScrollRef = useRef(false);
 
   // Özellik 8: Çift Ekran / Bölünmüş Çalışma (Not + Kart/Sözlü yan yana)
   const [splitMode, setSplitMode] = useState(false);
@@ -120,19 +150,24 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
   const [uploading, setUploading] = useState(false);
   const [transcribingId, setTranscribingId] = useState<number | null>(null);
 
-  const loadSharedNotes = async () => {
-    const sRes = await apiFetch<{ notes: SharedTopicNote[] }>(`/api/notes/topics/${topicId}/shared-notes`);
+  const effectiveTopicId = topic?.id ?? topicId;
+
+  const loadSharedNotes = async (targetId = effectiveTopicId) => {
+    const sRes = await apiFetch<{ notes: SharedTopicNote[] }>(`/api/notes/topics/${targetId}/shared-notes`);
     setSharedNotes(sRes.notes);
   };
 
   const loadAll = async () => {
     setFromOffline(false);
     try {
-      const [tRes, eRes, sRes, aRes] = await Promise.all([
-        apiFetch<{ topic: TopicDetail; flashcards: Flashcard[] }>(`/api/curriculum/topics/${topicId}`),
-        apiFetch<{ notes: ExtraNote[] }>(`/api/notes/topics/${topicId}/extra`),
-        apiFetch<{ notes: SharedTopicNote[] }>(`/api/notes/topics/${topicId}/shared-notes`),
-        apiFetch<{ recordings: AudioRecording[] }>(`/api/audio/topics/${topicId}/audio`),
+      const tRes = await apiFetch<{ topic: TopicDetail; flashcards: Flashcard[] }>(
+        `/api/curriculum/topics/${topicId}`
+      );
+      const canonicalId = tRes.topic.id;
+      const [eRes, sRes, aRes] = await Promise.all([
+        apiFetch<{ notes: ExtraNote[] }>(`/api/notes/topics/${canonicalId}/extra`),
+        apiFetch<{ notes: SharedTopicNote[] }>(`/api/notes/topics/${canonicalId}/shared-notes`),
+        apiFetch<{ recordings: AudioRecording[] }>(`/api/audio/topics/${canonicalId}/audio`),
       ]);
       setTopic(tRes.topic);
       setFlashcards(tRes.flashcards);
@@ -141,7 +176,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
       setRecordings(aRes.recordings);
       if (tRes.topic.term_kind === 'staj') {
         apiFetch<{ questions: OralQuestion[] }>(
-          `/api/oral/study?topic_id=${topicId}&includeAll=true`
+          `/api/oral/study?topic_id=${canonicalId}&includeAll=true`
         )
           .then((oRes) => setOralQuestions(oRes.questions || []))
           .catch(() => setOralQuestions([]));
@@ -150,8 +185,27 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
       }
       if (user) {
         setReadStatus(tRes.topic.progress_status);
+        apiFetch<{ ids: { topic: number[] } }>('/api/notes/bookmarks')
+          .then((res) => setIsStarred(res.ids.topic.includes(canonicalId)))
+          .catch(() => undefined);
       } else {
-        setReadStatus(getAnonTopicProgress()[tRes.topic.id] || 'not_started');
+        const anonMap = getAnonTopicProgress();
+        const idsToCheck = tRes.topic.sibling_topic_ids?.length
+          ? tRes.topic.sibling_topic_ids
+          : [canonicalId];
+        const statusRank: Record<TopicStatus, number> = {
+          not_started: 0,
+          studying: 1,
+          needs_review: 2,
+          completed: 3,
+        };
+        let bestStatus: TopicStatus = anonMap[canonicalId] || 'not_started';
+        for (const sid of idsToCheck) {
+          const st = anonMap[sid] || 'not_started';
+          if (statusRank[st] > statusRank[bestStatus]) bestStatus = st;
+        }
+        setReadStatus(bestStatus);
+        setIsStarred(getAnonBookmarks().topic.includes(canonicalId));
       }
     } catch {
       const offlineHit = getOfflineTopic(topicId);
@@ -159,27 +213,179 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
         setTopic(offlineHit);
         setFromOffline(true);
         setReadStatus(getAnonTopicProgress()[offlineHit.id] || 'not_started');
+        setIsStarred(getAnonBookmarks().topic.includes(offlineHit.id));
       }
     }
   };
 
   useEffect(() => {
+    restoredTopicRef.current = null;
+    restoringScrollRef.current = false;
+    setResumedBanner(null);
+    setRsvpSavedPct(null);
     loadAll().catch(() => undefined);
-    if (user) {
-      apiFetch<{ ids: { topic: number[] } }>('/api/notes/bookmarks')
-        .then((res) => setIsStarred(res.ids.topic.includes(topicId)))
-        .catch(() => undefined);
-    } else {
-      setIsStarred(getAnonBookmarks().topic.includes(topicId));
-    }
   }, [topicId, user]);
 
+  // Konu yüklendiğinde son aktif sekmeyi geri yükle
+  useEffect(() => {
+    if (!topic) return;
+    if (restoredTopicRef.current === topic.id) return;
+    restoredTopicRef.current = topic.id;
+    const saved = getTopicReadingProgress(topic.id);
+    if (saved.lastTab) {
+      if (saved.lastTab === 'sozlu' && topic.term_kind !== 'staj') {
+        setTab('ozet');
+      } else {
+        setTab(saved.lastTab);
+      }
+    }
+  }, [topic]);
+
+  // Aktif not sekmesi için kayıtlı RSVP yüzdesini ve normal kaydırma konumunu geri yükle
+  useEffect(() => {
+    if (!topic || !isNoteReadingTab(tab)) {
+      setRsvpSavedPct(null);
+      setResumedBanner(null);
+      restoringScrollRef.current = false;
+      return;
+    }
+
+    const saved = getTopicReadingProgress(topic.id);
+    const rsvpEntry = saved.rsvpByTab?.[tab];
+    if (rsvpEntry && rsvpEntry.totalWords > 1 && rsvpEntry.wordIndex > 0) {
+      setRsvpSavedPct(Math.round((rsvpEntry.wordIndex / (rsvpEntry.totalWords - 1)) * 100));
+    } else {
+      setRsvpSavedPct(null);
+    }
+
+    const scrollEntry = saved.scrollByTab?.[tab];
+    if (!scrollEntry || scrollEntry.scrollY < 180) {
+      setResumedBanner(null);
+      restoringScrollRef.current = false;
+      return;
+    }
+
+    const targetY = scrollEntry.scrollY;
+    const pct = Math.max(1, Math.min(99, Math.round(scrollEntry.ratio * 100)));
+    setResumedBanner({ pct, tab });
+    restoringScrollRef.current = true;
+
+    let cancelled = false;
+    let rafId: number | null = null;
+    let timer1: number | null = null;
+    let timer2: number | null = null;
+    let unlockTimer: number | null = null;
+
+    const finishRestore = () => {
+      restoringScrollRef.current = false;
+    };
+
+    const cancelRestore = () => {
+      cancelled = true;
+      finishRestore();
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (timer1 !== null) window.clearTimeout(timer1);
+      if (timer2 !== null) window.clearTimeout(timer2);
+      if (unlockTimer !== null) window.clearTimeout(unlockTimer);
+    };
+
+    const applyScroll = () => {
+      if (cancelled) return;
+      window.scrollTo({ top: targetY, behavior: 'auto' });
+    };
+
+    window.addEventListener('wheel', cancelRestore, { passive: true, once: true });
+    window.addEventListener('touchstart', cancelRestore, { passive: true, once: true });
+    window.addEventListener('pointerdown', cancelRestore, { passive: true, once: true });
+
+    applyScroll();
+    rafId = window.requestAnimationFrame(() => {
+      applyScroll();
+      timer1 = window.setTimeout(applyScroll, 80);
+      timer2 = window.setTimeout(() => {
+        applyScroll();
+        finishRestore();
+      }, 200);
+    });
+    unlockTimer = window.setTimeout(finishRestore, 260);
+
+    return () => {
+      cancelRestore();
+      window.removeEventListener('wheel', cancelRestore);
+      window.removeEventListener('touchstart', cancelRestore);
+      window.removeEventListener('pointerdown', cancelRestore);
+    };
+  }, [topic?.id, tab]);
+
+  // Okurken kalınan kaydırma konumunu periyodik ve çıkışta kaydet
+  useEffect(() => {
+    if (!topic || !isNoteReadingTab(tab) || rsvpOpen) return;
+    const activeTopicId = topic.id;
+    const activeTab = tab;
+    let didUserScroll = false;
+    let throttleTimer: number | null = null;
+
+    const computeRatio = (y: number) => {
+      const scrollable = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      return Math.max(0, Math.min(1, y / scrollable));
+    };
+
+    const persistCurrent = () => {
+      if (restoringScrollRef.current || !didUserScroll) return;
+      const y = window.scrollY;
+      saveTopicScrollProgress(activeTopicId, activeTab, y, computeRatio(y));
+    };
+
+    const onScroll = () => {
+      if (restoringScrollRef.current) return;
+      didUserScroll = true;
+      if (throttleTimer !== null) return;
+      throttleTimer = window.setTimeout(() => {
+        throttleTimer = null;
+        persistCurrent();
+      }, 350);
+    };
+
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      if (throttleTimer !== null) {
+        window.clearTimeout(throttleTimer);
+        throttleTimer = null;
+      }
+      persistCurrent();
+    };
+  }, [topic?.id, tab, rsvpOpen]);
+
+  const rsvpMarkdown = useMemo(() => {
+    if (!topic) return '';
+    if (tab === 'ozet') return topic.summary || '';
+    if (tab === 'super') {
+      return [
+        topic.super_summary || '',
+        topic.high_yield_traps ? `## Sınav Tuzakları\n${topic.high_yield_traps}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+    }
+    if (tab === 'sozlu') {
+      return [
+        topic.oral_summary || '',
+        topic.oral_super_summary ? `## Sözlü Hızlı Özet\n${topic.oral_super_summary}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+    }
+    return '';
+  }, [topic, tab]);
+
   const toggleTopicStar = async () => {
+    const targetId = topic?.id ?? topicId;
     if (user) {
       try {
         const res = await apiFetch<{ bookmarked: boolean }>('/api/notes/bookmarks/toggle', {
           method: 'POST',
-          body: JSON.stringify({ item_type: 'topic', item_id: topicId }),
+          body: JSON.stringify({ item_type: 'topic', item_id: targetId }),
         });
         setIsStarred(res.bookmarked);
       } catch {
@@ -187,7 +393,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
       }
       return;
     }
-    setIsStarred(toggleAnonBookmark('topic', topicId));
+    setIsStarred(toggleAnonBookmark('topic', targetId));
   };
 
   const openPlaylistPicker = async () => {
@@ -206,10 +412,11 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
   };
 
   const addTopicToPlaylist = async (playlistId: number) => {
+    const targetId = topic?.id ?? topicId;
     try {
       await apiFetch(`/api/notes/playlists/${playlistId}/items`, {
         method: 'POST',
-        body: JSON.stringify({ item_type: 'topic', item_id: topicId }),
+        body: JSON.stringify({ item_type: 'topic', item_id: targetId }),
       });
       setPlaylistMsg('Listeye eklendi ✓');
       setTimeout(() => {
@@ -301,7 +508,10 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
         body: JSON.stringify({ status: next }),
       });
     } else {
-      setAnonTopicProgress(topic.id, next);
+      const idsToSync = topic.sibling_topic_ids?.length ? topic.sibling_topic_ids : [topic.id];
+      for (const sid of idsToSync) {
+        setAnonTopicProgress(sid, next);
+      }
     }
     setReadStatus(next);
   };
@@ -433,7 +643,7 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
           className="inline-flex items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-stone-50 dark:border-stone-700 dark:bg-clinic-darkSurface"
         >
           <ArrowLeft className="h-4 w-4" />
-          Ders Programına Dön
+          {backLabel}
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -559,9 +769,25 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
                     <Flame className="h-3 w-3" /> High-Yield
                   </span>
                 )}
+                {topic.sibling_topic_ids && topic.sibling_topic_ids.length > 1 && (
+                  <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-clinic-teal dark:bg-emerald-950/60 dark:text-emerald-300">
+                    {topic.sibling_topic_ids.length} Derslik Ortak Not
+                  </span>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
+                {isNoteReadingTab(tab) && rsvpMarkdown.trim().length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setRsvpOpen(true)}
+                    title="Notu RSVP (kelime kelime odaklı hızlı okuma) ile oku"
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-clinic-teal transition hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+                  >
+                    <Zap className="h-3.5 w-3.5" />
+                    RSVP Oku{rsvpSavedPct !== null && rsvpSavedPct > 0 ? ` (%${rsvpSavedPct})` : ''}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setClozeMode((v) => !v)}
@@ -614,6 +840,26 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
                 </button>
               ))}
             </div>
+
+            {resumedBanner && resumedBanner.tab === tab && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <BookmarkCheck className="h-4 w-4 text-clinic-teal dark:text-emerald-400" />
+                  Kaldığın yerden devam ediliyor (%{resumedBanner.pct})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearTopicScrollProgress(topic.id, resumedBanner.tab);
+                    setResumedBanner(null);
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-clinic-teal hover:bg-emerald-50 dark:border-emerald-800 dark:bg-stone-900 dark:text-emerald-300"
+                >
+                  Başa Dön
+                </button>
+              </div>
+            )}
 
             <div className="pt-4">
               {tab === 'ozet' && (
@@ -1389,6 +1635,25 @@ export const TopicDetailPage: React.FC<Props> = ({ topicId, user, onBack }) => {
             </ClozeProvider>
           </div>
         </div>
+      )}
+
+      {isNoteReadingTab(tab) && (
+        <RsvpReaderModal
+          open={rsvpOpen}
+          onClose={() => setRsvpOpen(false)}
+          topicId={topic.id}
+          tabKey={tab}
+          topicTitle={topic.title}
+          tabLabel={NOTE_TAB_LABELS[tab]}
+          markdown={rsvpMarkdown}
+          onProgressChange={(wordIndex, totalWords) => {
+            if (totalWords > 1 && wordIndex > 0) {
+              setRsvpSavedPct(Math.round((wordIndex / (totalWords - 1)) * 100));
+            } else {
+              setRsvpSavedPct(null);
+            }
+          }}
+        />
       )}
     </div>
   );

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   BrainCircuit,
@@ -50,6 +50,7 @@ export function App() {
   const [anonTermId, setAnonTermId] = useState<number | null>(() => getAnonSelectedTermId());
   const [tab, setTab] = useState<NavTab>('dashboard');
   const [activeTopicId, setActiveTopicId] = useState<number | null>(null);
+  const returnScrollYRef = useRef<number | null>(null);
   const [authOpen, setAuthOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [welcomeOpen, setWelcomeOpen] = useState(false);
@@ -70,6 +71,10 @@ export function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     localStorage.setItem('gelengi_theme', dark ? 'dark' : 'light');
+    const metaTheme = document.getElementById('meta-theme-color');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', dark ? '#1c1917' : '#ffffff');
+    }
   }, [dark]);
 
   useEffect(() => {
@@ -170,6 +175,7 @@ export function App() {
       setAnonSelectedTermId(termId);
       setAnonTermId(termId);
     }
+    returnScrollYRef.current = null;
     setActiveTopicId(null);
   };
 
@@ -177,6 +183,7 @@ export function App() {
     await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
     setStoredToken(null);
     setUser(null);
+    returnScrollYRef.current = null;
     setActiveTopicId(null);
     checkRegistrationStatus().catch(() => undefined);
   };
@@ -202,14 +209,85 @@ export function App() {
   };
 
   const openTopic = (topicId: number) => {
+    if (activeTopicId === null) {
+      returnScrollYRef.current = window.scrollY;
+    }
     setActiveTopicId(topicId);
-    setTab('syllabus');
+  };
+
+  const closeTopic = () => {
+    setActiveTopicId(null);
+    window.dispatchEvent(new Event('gelengi:topic-updated'));
   };
 
   const selectTab = (next: NavTab) => {
+    returnScrollYRef.current = null;
     setActiveTopicId(null);
     setTab(next);
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
+
+  useLayoutEffect(() => {
+    if (activeTopicId !== null) {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+      return;
+    }
+    if (returnScrollYRef.current === null) return;
+
+    const targetY = returnScrollYRef.current;
+    returnScrollYRef.current = null;
+
+    let cancelled = false;
+    let rafId: number | null = null;
+    let timerId: number | null = null;
+
+    const cancel = () => {
+      cancelled = true;
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+
+    const restoreIfNeeded = () => {
+      if (cancelled) return;
+      if (Math.abs(window.scrollY - targetY) > 4) {
+        window.scrollTo({ top: targetY, behavior: 'auto' });
+      }
+    };
+
+    window.addEventListener('wheel', cancel, { passive: true, once: true });
+    window.addEventListener('touchstart', cancel, { passive: true, once: true });
+    window.addEventListener('pointerdown', cancel, { passive: true, once: true });
+
+    window.scrollTo({ top: targetY, behavior: 'auto' });
+    rafId = window.requestAnimationFrame(() => {
+      restoreIfNeeded();
+      timerId = window.setTimeout(restoreIfNeeded, 60);
+    });
+
+    return () => {
+      cancel();
+      window.removeEventListener('wheel', cancel);
+      window.removeEventListener('touchstart', cancel);
+      window.removeEventListener('pointerdown', cancel);
+    };
+  }, [activeTopicId]);
+
+  const backLabel = (() => {
+    switch (tab) {
+      case 'syllabus':
+        return 'Ders Programına Dön';
+      case 'dashboard':
+        return 'Ana Sayfaya Dön';
+      case 'highyield':
+        return 'High-Yield Listesine Dön';
+      case 'flashcards':
+        return 'Flashcardlara Dön';
+      case 'oral':
+        return 'Sözlü Simülatörüne Dön';
+      default:
+        return 'Önceki Sayfaya Dön';
+    }
+  })();
 
   const navItems: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'dashboard', label: 'Ana Sayfa', icon: Home },
@@ -314,9 +392,9 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen bg-clinic-bg text-stone-900 dark:bg-clinic-darkBg dark:text-stone-100">
+    <div className="min-h-[100dvh] bg-clinic-bg text-stone-900 dark:bg-clinic-darkBg dark:text-stone-100">
       {/* Üst Çubuk */}
-      <header className="sticky top-0 z-30 border-b border-stone-200 bg-white/90 backdrop-blur dark:border-stone-800 dark:bg-clinic-darkSurface/90">
+      <header className="safe-top sticky top-0 z-30 border-b border-stone-200 bg-white/95 backdrop-blur dark:border-stone-800 dark:bg-clinic-darkSurface/95">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-2.5">
           <button
             type="button"
@@ -447,39 +525,42 @@ export function App() {
         {/* Ana İçerik */}
         <main className="min-w-0 flex-1">
           <InstallPrompt />
-          <QrReminderBar activeTerm={activeTerm} />
+          <QrReminderBar activeTerm={activeTerm} user={user} />
 
-          {tab === 'dashboard' && (
-            <DashboardPage
-              user={user}
-              activeTerm={activeTerm}
-              onNavigate={selectTab}
-              onOpenTopic={openTopic}
-              onChangeTerm={() => setAccountOpen(true)}
-            />
-          )}
-          {tab === 'syllabus' && !activeTopicId && (
-            <SyllabusPage user={user} activeTerm={activeTerm} onOpenTopic={openTopic} />
-          )}
-          {tab === 'syllabus' && activeTopicId && (
+          <div className={activeTopicId !== null ? 'hidden' : undefined}>
+            {tab === 'dashboard' && (
+              <DashboardPage
+                user={user}
+                activeTerm={activeTerm}
+                onNavigate={selectTab}
+                onOpenTopic={openTopic}
+                onChangeTerm={() => setAccountOpen(true)}
+              />
+            )}
+            {tab === 'syllabus' && (
+              <SyllabusPage user={user} activeTerm={activeTerm} onOpenTopic={openTopic} />
+            )}
+            {tab === 'flashcards' && (
+              <FlashcardsPage user={user} activeTerm={activeTerm} onOpenTopic={openTopic} />
+            )}
+            {tab === 'oral' && (
+              <OralSimulatorPage user={user} activeTerm={activeTerm} onOpenTopic={openTopic} />
+            )}
+            {tab === 'highyield' && <HighYieldPage activeTerm={activeTerm} onOpenTopic={openTopic} />}
+            {tab === 'harvest' && <HarvestPage user={user} activeTerm={activeTerm} />}
+            {tab === 'features' && <FeaturesPage user={user} />}
+            {tab === 'moderation' && <ModerationPage user={user} activeTerm={activeTerm} />}
+            {tab === 'admin' && user?.isAdmin && (
+              <AdminPage user={user} onTermsChanged={() => loadTerms().catch(() => undefined)} />
+            )}
+          </div>
+          {activeTopicId !== null && (
             <TopicDetailPage
               topicId={activeTopicId}
               user={user}
-              onBack={() => setActiveTopicId(null)}
+              backLabel={backLabel}
+              onBack={closeTopic}
             />
-          )}
-          {tab === 'flashcards' && (
-            <FlashcardsPage user={user} activeTerm={activeTerm} onOpenTopic={openTopic} />
-          )}
-          {tab === 'oral' && (
-            <OralSimulatorPage user={user} activeTerm={activeTerm} onOpenTopic={openTopic} />
-          )}
-          {tab === 'highyield' && <HighYieldPage activeTerm={activeTerm} onOpenTopic={openTopic} />}
-          {tab === 'harvest' && <HarvestPage user={user} activeTerm={activeTerm} />}
-          {tab === 'features' && <FeaturesPage user={user} />}
-          {tab === 'moderation' && <ModerationPage user={user} activeTerm={activeTerm} />}
-          {tab === 'admin' && user?.isAdmin && (
-            <AdminPage user={user} onTermsChanged={() => loadTerms().catch(() => undefined)} />
           )}
 
           <footer className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-stone-200 pt-4 text-[11px] text-stone-500 dark:border-stone-800 dark:text-stone-400">

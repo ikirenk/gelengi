@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BellRing, Check, Clock, QrCode, X } from 'lucide-react';
 import { apiFetch } from '../api';
 import {
@@ -6,10 +6,11 @@ import {
   isQrCheckedInToday,
   markQrCheckedInToday,
 } from '../storage';
-import type { Course, Term, TopicListItem } from '../types';
+import type { Course, Term, TopicListItem, User } from '../types';
 
 interface Props {
   activeTerm: Term | null;
+  user?: User | null;
 }
 
 interface ActiveQrTopic {
@@ -18,9 +19,12 @@ interface ActiveQrTopic {
 }
 
 function toMinutes(hhmm: string): number | null {
-  const m = hhmm.match(/^(\d{2}):(\d{2})$/);
+  const m = hhmm.trim().match(/^(\d{1,2})[:.](\d{2})$/);
   if (!m) return null;
-  return Number(m[1]) * 60 + Number(m[2]);
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
 }
 
 function localDateIso(): string {
@@ -58,19 +62,56 @@ function saveTodayNotifiedMap(todayIso: string, map: Record<string, boolean>): v
   localStorage.setItem(QR_NOTIFIED_STORAGE_KEY, JSON.stringify(clean));
 }
 
-async function sendQrNotification(title: string, body: string, tag: string): Promise<void> {
-  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+function playGentleChime(): void {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const notes = [659.25, 880];
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      const t0 = ctx.currentTime + i * 0.14;
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(0.08, t0 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.25);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.26);
+    });
+    setTimeout(() => ctx.close().catch(() => undefined), 700);
+  } catch {
+    // Ses bağlamı kullanıcı etkileşimi olmadan engellenirse sessiz geç
+  }
+}
+
+async function sendQrNotification(
+  title: string,
+  body: string,
+  tag: string
+): Promise<'sent' | 'denied' | 'unsupported' | 'error'> {
+  if (typeof Notification === 'undefined') return 'unsupported';
+  if (Notification.permission !== 'granted') return 'denied';
   try {
     if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.getRegistration();
-      if (reg && 'showNotification' in reg) {
-        await reg.showNotification(title, {
+      const reg = await Promise.race([
+        navigator.serviceWorker.ready.catch(() => undefined),
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 1500)),
+      ]);
+      const resolvedReg = reg || (await navigator.serviceWorker.getRegistration().catch(() => undefined));
+      if (resolvedReg && 'showNotification' in resolvedReg) {
+        await resolvedReg.showNotification(title, {
           body,
           icon: '/icons/icon-192.png',
+          badge: '/icons/icon-192.png',
           tag,
-          renotify: false,
+          renotify: true,
+          vibrate: [180, 80, 180],
         } as NotificationOptions);
-        return;
+        return 'sent';
       }
     }
     new Notification(title, {
@@ -78,37 +119,43 @@ async function sendQrNotification(title: string, body: string, tag: string): Pro
       icon: '/icons/icon-192.png',
       tag,
     });
+    return 'sent';
   } catch {
-    // Tarayıcı bildirim kısıtlamalarını sessizce yoksay
+    return 'error';
   }
 }
 
-export const QrReminderBar: React.FC<Props> = ({ activeTerm }) => {
+export const QrReminderBar: React.FC<Props> = ({ activeTerm, user }) => {
   const [topics, setTopics] = useState<TopicListItem[]>([]);
   const [courses, setCourses] = useState<Course[]>([]);
   const [activeAlerts, setActiveAlerts] = useState<ActiveQrTopic[]>([]);
   const [snoozedUntil, setSnoozedUntil] = useState<Record<number, number>>({});
   const [testTopic, setTestTopic] = useState<ActiveQrTopic | null>(null);
-  const notifiedRef = useRef<Record<string, boolean>>(loadTodayNotifiedMap(localDateIso()));
+  const lastDateRef = useRef<string>(localDateIso());
+  const notifiedRef = useRef<Record<string, boolean>>(loadTodayNotifiedMap(lastDateRef.current));
 
-  const loadSyllabus = async () => {
+  const loadSyllabus = useCallback(async () => {
     if (!activeTerm) {
       setTopics([]);
       setCourses([]);
       return;
     }
-    const res = await apiFetch<{ courses: Course[]; topics: TopicListItem[] }>(
-      `/api/curriculum/terms/${activeTerm.id}/syllabus`
-    );
-    setCourses(res.courses);
-    setTopics(res.topics);
-  };
+    try {
+      const res = await apiFetch<{ courses: Course[]; topics: TopicListItem[] }>(
+        `/api/curriculum/terms/${activeTerm.id}/syllabus`
+      );
+      setCourses(res.courses);
+      setTopics(res.topics);
+    } catch {
+      // Test modu oturumu henüz açılmadıysa sessiz geç
+    }
+  }, [activeTerm?.id, user?.id]);
 
   useEffect(() => {
     loadSyllabus().catch(() => undefined);
-  }, [activeTerm?.id]);
+  }, [loadSyllabus]);
 
-  const evaluateAlerts = () => {
+  const evaluateAlerts = useCallback(() => {
     const prefs = getQrReminderPrefs();
     if (!prefs.enabled) {
       setActiveAlerts([]);
@@ -118,6 +165,11 @@ export const QrReminderBar: React.FC<Props> = ({ activeTerm }) => {
     const now = new Date();
     const nowMin = now.getHours() * 60 + now.getMinutes();
     const todayIso = localDateIso();
+    if (lastDateRef.current !== todayIso) {
+      lastDateRef.current = todayIso;
+      notifiedRef.current = loadTodayNotifiedMap(todayIso);
+    }
+
     const jsDay = now.getDay();
     const isoDay = jsDay === 0 ? 7 : jsDay;
 
@@ -147,6 +199,7 @@ export const QrReminderBar: React.FC<Props> = ({ activeTerm }) => {
           saveTodayNotifiedMap(todayIso, notifiedRef.current);
           const timeRange = `${t.start_time}${t.end_time ? `–${t.end_time}` : ''}`;
           const dateNote = t.lesson_date ? `${t.lesson_date} · ` : '';
+          playGentleChime();
           sendQrNotification(
             'Gelengi — QR Yoklama Hatırlatması',
             `${courseName}: ${t.title} (${dateNote}${timeRange}) için yoklama QR'ını okutmayı unutma.`,
@@ -157,16 +210,49 @@ export const QrReminderBar: React.FC<Props> = ({ activeTerm }) => {
     }
 
     setActiveAlerts(matches);
-  };
+  }, [topics, courses, snoozedUntil]);
 
   useEffect(() => {
     evaluateAlerts();
-    const timer = setInterval(evaluateAlerts, 15000);
+
+    // Gün içindeki yaklaşan QR dersleri için tam dakika başı zamanlayıcılar kur
+    const prefs = getQrReminderPrefs();
+    const timers: number[] = [];
+    if (prefs.enabled) {
+      const now = new Date();
+      const todayIso = localDateIso();
+      const jsDay = now.getDay();
+      const isoDay = jsDay === 0 ? 7 : jsDay;
+      const dayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      const nowMs = now.getTime();
+
+      for (const t of topics) {
+        if (t.requires_qr === 0 || !t.start_time || isQrCheckedInToday(t.id)) continue;
+        const dateMatches = t.lesson_date ? t.lesson_date === todayIso : t.day_of_week === isoDay;
+        if (!dateMatches) continue;
+        const startMin = toMinutes(t.start_time);
+        if (startMin === null) continue;
+        const triggerMs = dayMidnight + (startMin - prefs.leadMinutes) * 60000 + 200;
+        const delay = triggerMs - nowMs;
+        if (delay > 500 && delay <= 12 * 3600 * 1000) {
+          timers.push(window.setTimeout(evaluateAlerts, delay));
+        }
+        const snoozeExp = snoozedUntil[t.id];
+        if (snoozeExp && snoozeExp > nowMs && snoozeExp - nowMs <= 3600 * 1000) {
+          timers.push(window.setTimeout(evaluateAlerts, snoozeExp - nowMs + 250));
+        }
+      }
+    }
+
+    const intervalId = window.setInterval(evaluateAlerts, 15000);
     const onPrefsChanged = () => evaluateAlerts();
     const onFocusOrVisible = () => {
       if (typeof document === 'undefined' || !document.hidden) {
         evaluateAlerts();
       }
+    };
+    const onSyllabusUpdated = () => {
+      loadSyllabus().catch(() => undefined);
     };
     const onTest = () => {
       const sample = topics[0] || {
@@ -185,27 +271,31 @@ export const QrReminderBar: React.FC<Props> = ({ activeTerm }) => {
       };
       const cName = courses.find((c) => c.id === sample.course_id)?.name || 'Yoklama Testi';
       setTestTopic({ topic: sample, courseName: cName });
+      playGentleChime();
       sendQrNotification(
         'Gelengi — Test QR Hatırlatması',
         `${cName}: ${sample.title} (${sample.lesson_date || localDateIso()} · ${sample.start_time}) yoklama QR okutma zamanı.`,
         `test-${Date.now()}`
-      );
+      ).then((status) => {
+        window.dispatchEvent(new CustomEvent('gelengi:qr-test-result', { detail: { status } }));
+      });
     };
 
     window.addEventListener('gelengi:qr-prefs-changed', onPrefsChanged);
     window.addEventListener('gelengi:qr-test', onTest);
-    window.addEventListener('gelengi:syllabus-updated', loadSyllabus);
+    window.addEventListener('gelengi:syllabus-updated', onSyllabusUpdated);
     window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
     return () => {
-      clearInterval(timer);
+      timers.forEach((id) => window.clearTimeout(id));
+      window.clearInterval(intervalId);
       window.removeEventListener('gelengi:qr-prefs-changed', onPrefsChanged);
       window.removeEventListener('gelengi:qr-test', onTest);
-      window.removeEventListener('gelengi:syllabus-updated', loadSyllabus);
+      window.removeEventListener('gelengi:syllabus-updated', onSyllabusUpdated);
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
-  }, [topics, courses, snoozedUntil]);
+  }, [topics, courses, snoozedUntil, evaluateAlerts, loadSyllabus]);
 
   const list = testTopic ? [testTopic, ...activeAlerts] : activeAlerts;
   if (list.length === 0) return null;
@@ -259,9 +349,13 @@ export const QrReminderBar: React.FC<Props> = ({ activeTerm }) => {
             {topic.id > 0 && (
               <button
                 type="button"
-                onClick={() =>
-                  setSnoozedUntil((prev) => ({ ...prev, [topic.id]: Date.now() + 5 * 60 * 1000 }))
-                }
+                onClick={() => {
+                  const todayIso = localDateIso();
+                  const notifyKey = `${todayIso}:${topic.id}`;
+                  delete notifiedRef.current[notifyKey];
+                  saveTodayNotifiedMap(todayIso, notifiedRef.current);
+                  setSnoozedUntil((prev) => ({ ...prev, [topic.id]: Date.now() + 5 * 60 * 1000 }));
+                }}
                 className="rounded-xl border border-amber-300 bg-white px-2.5 py-1.5 font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-stone-900 dark:text-amber-200"
               >
                 5 dk Ertele

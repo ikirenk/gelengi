@@ -4,6 +4,11 @@ import type { ModuleContext } from '../../types.js';
 import { hasTermRole, primaryRoleLabel, requireAuth } from '../../middleware/auth.js';
 import { logAudit } from '../../utils/audit.js';
 import { parseCsv } from '../../utils/csv.js';
+import {
+  annotateSyllabusSiblings,
+  getSiblingGroup,
+  pickHighestTopicStatus,
+} from './siblings.js';
 
 const progressSchema = z.object({
   status: z.enum(['not_started', 'studying', 'needs_review', 'completed']),
@@ -197,9 +202,34 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
         ORDER BY t.week_number ASC, t.day_of_week ASC, t.start_time ASC, t.schedule_order ASC, t.id ASC
       `
       )
-      .all(...params);
+      .all(...params) as Array<{
+        id: number;
+        title: string;
+        progress_status: string;
+      } & Record<string, unknown>>;
 
-    res.json({ term, courses, topics });
+    const allTermTopics = search
+      ? (db
+          .prepare(
+            `
+            SELECT
+              t.id,
+              t.title,
+              COALESCE(tp.status, 'not_started') AS progress_status
+            FROM topics t
+            JOIN courses c ON c.id = t.course_id
+            LEFT JOIN topic_progress tp ON tp.topic_id = t.id AND tp.user_id = ?
+            WHERE c.term_id = ?
+          `
+          )
+          .all(userId ?? -1, termId) as Array<{
+            id: number;
+            title: string;
+            progress_status: string;
+          }>)
+      : undefined;
+
+    res.json({ term, courses, topics: annotateSyllabusSiblings(topics, allTermTopics) });
   });
 
   router.get('/search', (req, res) => {
@@ -430,6 +460,7 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
   router.get('/topics/:id', (req, res) => {
     const topicId = Number(req.params.id);
     const userId = req.user?.id ?? -1;
+    const { canonicalId, siblingIds } = getSiblingGroup(db, topicId);
 
     const topic = db
       .prepare(
@@ -449,10 +480,23 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
         WHERE t.id = ?
       `
       )
-      .get(userId, topicId);
+      .get(userId, canonicalId) as (Record<string, unknown> & { progress_status: string }) | undefined;
 
     if (!topic) {
       return res.status(404).json({ error: 'Konu bulunamadı.' });
+    }
+
+    const sibPlaceholders = siblingIds.map(() => '?').join(',');
+    let progressStatus = topic.progress_status;
+    if (userId > 0 && siblingIds.length > 1) {
+      const progressRows = db
+        .prepare(
+          `SELECT status FROM topic_progress WHERE user_id = ? AND topic_id IN (${sibPlaceholders})`
+        )
+        .all(userId, ...siblingIds) as Array<{ status: string }>;
+      if (progressRows.length > 0) {
+        progressStatus = pickHighestTopicStatus(progressRows.map((r) => r.status));
+      }
     }
 
     const flashcards = db
@@ -460,13 +504,21 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
         `
         SELECT id, deck_id, topic_id, front, back, explanation, source_type, exam_year, is_high_yield, answer_status, verification_note
         FROM flashcards
-        WHERE topic_id = ?
+        WHERE topic_id IN (${sibPlaceholders})
         ORDER BY is_high_yield DESC, id ASC
       `
       )
-      .all(topicId);
+      .all(...siblingIds);
 
-    res.json({ topic, flashcards });
+    res.json({
+      topic: {
+        ...topic,
+        progress_status: progressStatus,
+        canonical_topic_id: canonicalId,
+        sibling_topic_ids: siblingIds,
+      },
+      flashcards,
+    });
   });
 
   router.put('/topics/:id/progress', requireAuth, (req, res) => {
@@ -481,7 +533,8 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
       return res.status(404).json({ error: 'Konu bulunamadı.' });
     }
 
-    db.prepare(
+    const { siblingIds } = getSiblingGroup(db, topicId);
+    const upsertProgress = db.prepare(
       `
       INSERT INTO topic_progress (user_id, topic_id, status, updated_at)
       VALUES (?, ?, ?, datetime('now'))
@@ -489,9 +542,21 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
         status = excluded.status,
         updated_at = datetime('now')
     `
-    ).run(req.user!.id, topicId, parsed.data.status);
+    );
 
-    res.json({ ok: true, topic_id: topicId, status: parsed.data.status });
+    const tx = db.transaction(() => {
+      for (const id of siblingIds) {
+        upsertProgress.run(req.user!.id, id, parsed.data.status);
+      }
+    });
+    tx();
+
+    res.json({
+      ok: true,
+      topic_id: topicId,
+      synced_topic_ids: siblingIds,
+      status: parsed.data.status,
+    });
   });
 
   router.patch('/terms/:termId/exam-date', requireAuth, (req, res) => {

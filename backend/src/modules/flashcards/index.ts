@@ -7,6 +7,7 @@ import { z } from 'zod';
 import type { ModuleContext } from '../../types.js';
 import { hasTermRole, primaryRoleLabel, requireAuth } from '../../middleware/auth.js';
 import { logAudit } from '../../utils/audit.js';
+import { expandSiblingTopicIds } from '../curriculum/siblings.js';
 import { parseExamPeriod } from '../../utils/examPeriod.js';
 import { extractApkgCards } from './apkg.js';
 
@@ -101,53 +102,7 @@ function csvEscape(val: string): string {
   return val;
 }
 
-function stripTopicPartSuffix(title: string): string {
-  return title
-    .replace(/-(?:1|2|II|I)$/i, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
-}
-
-export function expandSiblingTopicIds(db: ModuleContext['db'], baseTopicIds: number[]): number[] {
-  if (baseTopicIds.length === 0) return [];
-  const placeholders = baseTopicIds.map(() => '?').join(',');
-  const baseTopics = db
-    .prepare(
-      `
-      SELECT t.id, t.title, c.term_id
-      FROM topics t
-      JOIN courses c ON c.id = t.course_id
-      WHERE t.id IN (${placeholders})
-    `
-    )
-    .all(...baseTopicIds) as Array<{ id: number; title: string; term_id: number }>;
-
-  if (baseTopics.length === 0) return baseTopicIds;
-
-  const termIds = Array.from(new Set(baseTopics.map((t) => t.term_id)));
-  const baseKeys = new Set(baseTopics.map((t) => stripTopicPartSuffix(t.title)));
-
-  const termPlaceholders = termIds.map(() => '?').join(',');
-  const termTopics = db
-    .prepare(
-      `
-      SELECT t.id, t.title
-      FROM topics t
-      JOIN courses c ON c.id = t.course_id
-      WHERE c.term_id IN (${termPlaceholders})
-    `
-    )
-    .all(...termIds) as Array<{ id: number; title: string }>;
-
-  const expanded = new Set<number>(baseTopicIds);
-  for (const tp of termTopics) {
-    if (baseKeys.has(stripTopicPartSuffix(tp.title))) {
-      expanded.add(tp.id);
-    }
-  }
-  return Array.from(expanded);
-}
+export { expandSiblingTopicIds };
 
 export function createFlashcardsRouter({ db }: ModuleContext): Router {
   const router = Router();

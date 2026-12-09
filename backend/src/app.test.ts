@@ -1018,4 +1018,74 @@ describe('Gelengi API entegrasyon testleri', () => {
     expect(updatedB.lesson_date).toBe('2026-04-08');
     expect(updatedB.start_time).toBe('10:30');
   });
+
+  it('-1 ve -2 kardeş dersler aynı ortak notu açar, okuma durumu senkronize olur ve ders sayısı değişmez', async () => {
+    const modToken = await loginAs('demo_mod');
+    const studentToken = await loginAs('demo_ogrenci');
+
+    const beforeSyl = await request(app).get('/api/curriculum/terms/1/syllabus');
+    expect(beforeSyl.status).toBe(200);
+    const beforeCount = beforeSyl.body.topics.length;
+
+    const createPart1 = await request(app)
+      .post('/api/curriculum/terms/1/topics')
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({
+        course_name: 'Fizyoloji',
+        title: 'Solunum Mekanikleri-1',
+        week_number: 2,
+        lesson_date: '2026-04-13',
+        start_time: '09:00',
+        end_time: '09:50',
+        lecture_hours: 1,
+      });
+    expect(createPart1.status).toBe(201);
+    const part1Id = createPart1.body.topic.id as number;
+
+    const createPart2 = await request(app)
+      .post('/api/curriculum/terms/1/topics')
+      .set('Authorization', `Bearer ${modToken}`)
+      .send({
+        course_name: 'Fizyoloji',
+        title: 'Solunum Mekanikleri-2',
+        week_number: 2,
+        lesson_date: '2026-04-13',
+        start_time: '10:00',
+        end_time: '10:50',
+        lecture_hours: 1,
+      });
+    expect(createPart2.status).toBe(201);
+    const part2Id = createPart2.body.topic.id as number;
+
+    // 2. dersi açmak 1. dersin (kanonik) notunu getirir ve her iki kardeş ID'yi içerir
+    const openPart2 = await request(app)
+      .get(`/api/curriculum/topics/${part2Id}`)
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(openPart2.status).toBe(200);
+    expect(openPart2.body.topic.id).toBe(part1Id);
+    expect(openPart2.body.topic.canonical_topic_id).toBe(part1Id);
+    expect(openPart2.body.topic.sibling_topic_ids).toEqual([part1Id, part2Id]);
+
+    // Birini okundu işaretleyince diğeri de okundu olur, toplam ders sayısı 2 artmış haliyle korunur
+    const markRes = await request(app)
+      .put(`/api/curriculum/topics/${part2Id}/progress`)
+      .set('Authorization', `Bearer ${studentToken}`)
+      .send({ status: 'completed' });
+    expect(markRes.status).toBe(200);
+    expect(markRes.body.synced_topic_ids).toEqual([part1Id, part2Id]);
+
+    const afterSyl = await request(app)
+      .get('/api/curriculum/terms/1/syllabus')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(afterSyl.status).toBe(200);
+    expect(afterSyl.body.topics.length).toBe(beforeCount + 2);
+
+    const row1 = afterSyl.body.topics.find((t: { id: number }) => t.id === part1Id);
+    const row2 = afterSyl.body.topics.find((t: { id: number }) => t.id === part2Id);
+    expect(row1.progress_status).toBe('completed');
+    expect(row2.progress_status).toBe('completed');
+    expect(row1.canonical_topic_id).toBe(part1Id);
+    expect(row2.canonical_topic_id).toBe(part1Id);
+    expect(row1.sibling_topic_ids).toEqual([part1Id, part2Id]);
+  });
 });

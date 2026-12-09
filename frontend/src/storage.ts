@@ -346,3 +346,174 @@ export function removeAnonMistake(key: string): AnonMistakeEntry[] {
   localStorage.setItem(ANON_MISTAKES_KEY, JSON.stringify(list));
   return list;
 }
+
+export type NoteReadingTab = 'ozet' | 'super' | 'sozlu';
+
+export interface TopicScrollEntry {
+  scrollY: number;
+  ratio: number;
+  updatedAt: number;
+}
+
+export interface TopicRsvpEntry {
+  wordIndex: number;
+  totalWords: number;
+  updatedAt: number;
+}
+
+export interface TopicReadingProgress {
+  lastTab?: NoteReadingTab;
+  scrollByTab?: Partial<Record<NoteReadingTab, TopicScrollEntry>>;
+  rsvpByTab?: Partial<Record<NoteReadingTab, TopicRsvpEntry>>;
+}
+
+export interface RsvpPrefs {
+  wpm: number;
+  chunkSize: 1 | 2;
+  orpHighlight: boolean;
+}
+
+const READING_PROGRESS_KEY = 'gelengi_reading_progress_v1';
+const RSVP_PREFS_KEY = 'gelengi_rsvp_prefs_v1';
+const MAX_STORED_READING_TOPICS = 200;
+
+function loadReadingProgressMap(): Record<string, TopicReadingProgress> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(READING_PROGRESS_KEY) || '{}') as Record<
+      string,
+      TopicReadingProgress
+    >;
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function getLatestEntryTimestamp(entry: TopicReadingProgress): number {
+  let latest = 0;
+  for (const v of Object.values(entry.scrollByTab || {})) {
+    if (v && v.updatedAt > latest) latest = v.updatedAt;
+  }
+  for (const v of Object.values(entry.rsvpByTab || {})) {
+    if (v && v.updatedAt > latest) latest = v.updatedAt;
+  }
+  return latest;
+}
+
+function persistReadingProgressMap(map: Record<string, TopicReadingProgress>): void {
+  try {
+    const keys = Object.keys(map);
+    if (keys.length > MAX_STORED_READING_TOPICS) {
+      const sorted = keys
+        .sort((a, b) => getLatestEntryTimestamp(map[b]) - getLatestEntryTimestamp(map[a]))
+        .slice(0, MAX_STORED_READING_TOPICS);
+      const pruned: Record<string, TopicReadingProgress> = {};
+      for (const k of sorted) {
+        pruned[k] = map[k];
+      }
+      localStorage.setItem(READING_PROGRESS_KEY, JSON.stringify(pruned));
+      return;
+    }
+    localStorage.setItem(READING_PROGRESS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getTopicReadingProgress(topicId: number): TopicReadingProgress {
+  const map = loadReadingProgressMap();
+  return map[String(topicId)] || {};
+}
+
+export function saveTopicScrollProgress(
+  topicId: number,
+  tab: NoteReadingTab,
+  scrollY: number,
+  ratio: number
+): void {
+  const map = loadReadingProgressMap();
+  const key = String(topicId);
+  const current = map[key] || {};
+  const clampedScroll = Math.max(0, Math.round(scrollY));
+  const clampedRatio = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
+  map[key] = {
+    ...current,
+    lastTab: tab,
+    scrollByTab: {
+      ...(current.scrollByTab || {}),
+      [tab]: {
+        scrollY: clampedScroll,
+        ratio: clampedRatio,
+        updatedAt: Date.now(),
+      },
+    },
+  };
+  persistReadingProgressMap(map);
+}
+
+export function clearTopicScrollProgress(topicId: number, tab: NoteReadingTab): void {
+  const map = loadReadingProgressMap();
+  const key = String(topicId);
+  const current = map[key];
+  if (!current?.scrollByTab?.[tab]) return;
+  const nextScrollByTab = { ...current.scrollByTab };
+  delete nextScrollByTab[tab];
+  map[key] = {
+    ...current,
+    scrollByTab: nextScrollByTab,
+  };
+  persistReadingProgressMap(map);
+}
+
+export function saveTopicRsvpProgress(
+  topicId: number,
+  tab: NoteReadingTab,
+  wordIndex: number,
+  totalWords: number
+): void {
+  const map = loadReadingProgressMap();
+  const key = String(topicId);
+  const current = map[key] || {};
+  const safeTotal = Math.max(1, Math.round(totalWords));
+  const safeIdx = Math.max(0, Math.min(safeTotal - 1, Math.round(wordIndex)));
+  map[key] = {
+    ...current,
+    lastTab: tab,
+    rsvpByTab: {
+      ...(current.rsvpByTab || {}),
+      [tab]: {
+        wordIndex: safeIdx,
+        totalWords: safeTotal,
+        updatedAt: Date.now(),
+      },
+    },
+  };
+  persistReadingProgressMap(map);
+}
+
+export function getRsvpPrefs(): RsvpPrefs {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RSVP_PREFS_KEY) || '{}') as Partial<RsvpPrefs>;
+    const wpm = typeof raw.wpm === 'number' ? Math.max(120, Math.min(750, raw.wpm)) : 300;
+    const chunkSize: 1 | 2 = raw.chunkSize === 2 ? 2 : 1;
+    const orpHighlight = raw.orpHighlight !== false;
+    return { wpm, chunkSize, orpHighlight };
+  } catch {
+    return { wpm: 300, chunkSize: 1, orpHighlight: true };
+  }
+}
+
+export function saveRsvpPrefs(prefs: RsvpPrefs): void {
+  try {
+    localStorage.setItem(
+      RSVP_PREFS_KEY,
+      JSON.stringify({
+        wpm: Math.max(120, Math.min(750, Math.round(prefs.wpm))),
+        chunkSize: prefs.chunkSize === 2 ? 2 : 1,
+        orpHighlight: Boolean(prefs.orpHighlight),
+      })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}

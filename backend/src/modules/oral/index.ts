@@ -277,8 +277,9 @@ export function createOralRouter({ db }: ModuleContext): Router {
       params.push(courseId);
     }
     if (topicId && !Number.isNaN(topicId)) {
-      clauses.push('oq.topic_id = ?');
-      params.push(topicId);
+      const ids = expandSiblingTopicIds(db, [topicId]);
+      clauses.push(`oq.topic_id IN (${ids.map(() => '?').join(',')})`);
+      params.push(...ids);
     }
     if (topicIdsRaw !== null) {
       const rawIds = topicIdsRaw
