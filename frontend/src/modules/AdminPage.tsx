@@ -17,6 +17,20 @@ interface AdminOverview {
   flashcards: number;
   pending_proposals: number;
   audio_recordings: number;
+  open_reports?: number;
+}
+
+interface AdminReportRow {
+  id: number;
+  category: 'telif' | 'kvkk' | 'yanlis_bilgi' | 'uygunsuz' | 'diger';
+  target_ref: string;
+  reason: string;
+  contact_note: string;
+  reporter_username: string | null;
+  status: 'open' | 'resolved' | 'dismissed';
+  admin_note: string;
+  created_at: string;
+  resolved_at: string;
 }
 
 interface AdminUserRow {
@@ -30,13 +44,14 @@ interface AdminUserRow {
   roles: Array<{ role: string; term_name: string | null }>;
 }
 
-type AdminTab = 'overview' | 'terms' | 'curriculum' | 'csv' | 'decks' | 'users';
+type AdminTab = 'overview' | 'terms' | 'curriculum' | 'csv' | 'decks' | 'users' | 'reports';
 
 export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
   const [tab, setTab] = useState<AdminTab>('overview');
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [terms, setTerms] = useState<Term[]>([]);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [reports, setReports] = useState<AdminReportRow[]>([]);
   const [courses, setCourses] = useState<Course[]>([]);
   const [decks, setDecks] = useState<Deck[]>([]);
   const [msg, setMsg] = useState('');
@@ -62,24 +77,39 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
   const [deckDesc, setDeckDesc] = useState('');
 
   const [inviteOnly, setInviteOnly] = useState(false);
+  const [audioHidden, setAudioHidden] = useState(false);
+  const [maintenanceAdminOnly, setMaintenanceAdminOnly] = useState(false);
+  const [savedPasscode, setSavedPasscode] = useState('');
+  const [passcodeDraft, setPasscodeDraft] = useState('');
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newUserTermId, setNewUserTermId] = useState<number>(1);
   const [newUserIsAdmin, setNewUserIsAdmin] = useState(false);
 
   const loadAll = async () => {
-    const [ov, tRes, uRes, dRes, sRes] = await Promise.all([
+    const [ov, tRes, uRes, dRes, sRes, rRes] = await Promise.all([
       apiFetch<{ counts: AdminOverview }>('/api/admin/overview'),
       apiFetch<{ terms: Term[] }>('/api/curriculum/terms'),
       apiFetch<{ users: AdminUserRow[] }>('/api/admin/users'),
       apiFetch<{ decks: Deck[] }>('/api/flashcards/decks'),
-      apiFetch<{ test_mode_invite_only: boolean }>('/api/admin/settings'),
+      apiFetch<{
+        test_mode_invite_only: boolean;
+        audio_upload_hidden?: boolean;
+        maintenance_admin_only?: boolean;
+        registration_passcode?: string;
+      }>('/api/admin/settings'),
+      apiFetch<{ reports: AdminReportRow[] }>('/api/admin/reports'),
     ]);
     setOverview(ov.counts);
     setTerms(tRes.terms);
     setUsers(uRes.users);
     setDecks(dRes.decks);
+    setReports(rRes.reports || []);
     setInviteOnly(Boolean(sRes.test_mode_invite_only));
+    setAudioHidden(Boolean(sRes.audio_upload_hidden));
+    setMaintenanceAdminOnly(Boolean(sRes.maintenance_admin_only));
+    setSavedPasscode(sRes.registration_passcode || '');
+    setPasscodeDraft(sRes.registration_passcode || '');
 
     if (tRes.terms.length > 0) {
       const firstId = tRes.terms[0].id;
@@ -216,9 +246,71 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
         body: JSON.stringify({ test_mode_invite_only: next }),
       });
       setInviteOnly(next);
+      window.dispatchEvent(new Event('gelengi:settings-updated'));
       setMsg(next ? 'Test modu açıldı: dışarıdan yeni kayıt kapatıldı.' : 'Test modu kapatıldı: herkese açık kayıt açıldı.');
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Ayar güncellenemedi.');
+    }
+  };
+
+  const toggleAudioHidden = async () => {
+    setMsg('');
+    try {
+      const next = !audioHidden;
+      await apiFetch('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ audio_upload_hidden: next }),
+      });
+      setAudioHidden(next);
+      window.dispatchEvent(new Event('gelengi:settings-updated'));
+      setMsg(
+        next
+          ? 'Ses kaydı yükleme sekmesi tüm konularda tamamen gizlendi.'
+          : 'Ses kaydı yükleme sekmesi tekrar görünür yapıldı.'
+      );
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Ayar güncellenemedi.');
+    }
+  };
+
+  const toggleMaintenanceAdminOnly = async () => {
+    setMsg('');
+    try {
+      const next = !maintenanceAdminOnly;
+      await apiFetch('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ maintenance_admin_only: next }),
+      });
+      setMaintenanceAdminOnly(next);
+      window.dispatchEvent(new Event('gelengi:settings-updated'));
+      setMsg(
+        next
+          ? 'Site admin dışındaki tüm kullanıcılara kapatıldı.'
+          : 'Site erişimi tekrar tüm kullanıcılara açıldı.'
+      );
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Ayar güncellenemedi.');
+    }
+  };
+
+  const savePasscodeSetting = async (nextCode: string) => {
+    setMsg('');
+    try {
+      const res = await apiFetch<{ registration_passcode?: string }>('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ registration_passcode: nextCode.trim() }),
+      });
+      const stored = res.registration_passcode || '';
+      setSavedPasscode(stored);
+      setPasscodeDraft(stored);
+      window.dispatchEvent(new Event('gelengi:settings-updated'));
+      setMsg(
+        stored
+          ? 'Sınıf / kayıt davet kodu güncellendi. Yeni kayıtlar bu kodu girmek zorunda.'
+          : 'Sınıf / kayıt davet kodu kaldırıldı; açık kayıt aktif.'
+      );
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Davet kodu kaydedilemedi.');
     }
   };
 
@@ -258,6 +350,20 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
     }
   };
 
+  const updateReportStatus = async (id: number, status: 'open' | 'resolved' | 'dismissed') => {
+    setMsg('');
+    try {
+      await apiFetch(`/api/admin/reports/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      await loadAll();
+      setMsg('İçerik bildirimi güncellendi.');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Bildirim güncellenemedi.');
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div>
@@ -279,6 +385,7 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
             ['csv', 'CSV İçe Aktar'],
             ['decks', 'Desteler'],
             ['users', 'Kullanıcılar'],
+            ['reports', `Bildirimler${overview?.open_reports ? ` (${overview.open_reports})` : ''}`],
           ] as Array<[AdminTab, string]>
         ).map(([id, label]) => (
           <button
@@ -303,24 +410,115 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
       )}
 
       {tab === 'overview' && overview && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          {[
-            ['Kullanıcı', overview.users],
-            ['Dönem / Staj', overview.terms],
-            ['Ders', overview.courses],
-            ['Konu', overview.topics],
-            ['Flashcard', overview.flashcards],
-            ['Bekleyen Talep', overview.pending_proposals],
-            ['Ses Kaydı', overview.audio_recordings],
-          ].map(([label, val]) => (
-            <div
-              key={label}
-              className="rounded-2xl border border-stone-200 bg-white p-4 dark:border-stone-800 dark:bg-clinic-darkSurface"
-            >
-              <div className="text-2xl font-bold text-clinic-teal">{val}</div>
-              <div className="text-xs text-stone-500">{label}</div>
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {[
+              ['Kullanıcı', overview.users],
+              ['Dönem / Staj', overview.terms],
+              ['Ders', overview.courses],
+              ['Konu', overview.topics],
+              ['Flashcard', overview.flashcards],
+              ['Bekleyen Talep', overview.pending_proposals],
+              ['Ses Kaydı', overview.audio_recordings],
+              ['Açık Bildirim', overview.open_reports ?? 0],
+            ].map(([label, val]) => (
+              <div
+                key={label}
+                className="rounded-2xl border border-stone-200 bg-white p-4 dark:border-stone-800 dark:bg-clinic-darkSurface"
+              >
+                <div className="text-2xl font-bold text-clinic-teal">{val}</div>
+                <div className="text-xs text-stone-500">{label}</div>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div>
+              <div className="font-bold text-stone-900 dark:text-stone-100">
+                Ses Kaydı Yükleme Bölümü
+              </div>
+              <div className="text-stone-500">
+                Gizlendiğinde konu detayındaki &ldquo;Ses Kayıtları&rdquo; sekmesi ve yükleme alanı kullanıcılara hiç gösterilmez.
+              </div>
             </div>
-          ))}
+            <button
+              type="button"
+              onClick={toggleAudioHidden}
+              className={`rounded-xl px-4 py-2 font-bold text-white ${
+                audioHidden ? 'bg-rose-600 hover:bg-rose-700' : 'bg-clinic-teal hover:bg-emerald-800'
+              }`}
+            >
+              {audioHidden ? 'Ses Kaydı Gizli (Göster)' : 'Ses Kaydı Görünür (Gizle)'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div>
+              <div className="font-bold text-stone-900 dark:text-stone-100">
+                Siteyi Admin Dışında Herkese Kapat
+              </div>
+              <div className="text-stone-500">
+                Açıldığında giriş yapmış normal öğrenciler ve anonim ziyaretçiler dahil herkes kilit ekranı görür; yalnız admin erişebilir.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={toggleMaintenanceAdminOnly}
+              className={`rounded-xl px-4 py-2 font-bold text-white ${
+                maintenanceAdminOnly ? 'bg-rose-600 hover:bg-rose-700' : 'bg-stone-600 hover:bg-stone-700'
+              }`}
+            >
+              {maintenanceAdminOnly ? 'Site Kilitli (Herkese Aç)' : 'Site Açık (Admin Harici Kapat)'}
+            </button>
+          </div>
+
+          <div className="space-y-2 rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-bold text-stone-900 dark:text-stone-100">
+                  Sınıf / Kayıt Davet Kodu
+                </div>
+                <div className="text-stone-500">
+                  Belirlendiğinde yeni kayıt olan her kullanıcı bu kodu doğru girmek zorundadır (boş bırakılırsa kod sorulmaz).
+                </div>
+              </div>
+              <span
+                className={`rounded-lg px-2 py-0.5 font-semibold ${
+                  savedPasscode
+                    ? 'bg-emerald-100 text-clinic-teal dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : 'bg-stone-100 text-stone-500 dark:bg-stone-800 dark:text-stone-400'
+                }`}
+              >
+                {savedPasscode ? 'Kod Aktif' : 'Kod Yok'}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                maxLength={128}
+                value={passcodeDraft}
+                onChange={(e) => setPasscodeDraft(e.target.value)}
+                placeholder="Örn. sinif-kodu-2026"
+                className="min-w-[200px] flex-1 rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+              />
+              <button
+                type="button"
+                onClick={() => savePasscodeSetting(passcodeDraft)}
+                className="rounded-xl bg-clinic-teal px-4 py-2 font-bold text-white hover:bg-emerald-800"
+              >
+                Kaydet
+              </button>
+              {savedPasscode && (
+                <button
+                  type="button"
+                  onClick={() => savePasscodeSetting('')}
+                  className="rounded-xl border border-stone-300 px-3 py-2 font-semibold text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+                >
+                  Kodu Kaldır
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
@@ -580,6 +778,94 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
             </button>
           </div>
 
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div>
+              <div className="font-bold text-stone-900 dark:text-stone-100">
+                Ses Kaydı Yükleme Bölümü
+              </div>
+              <div className="text-stone-500">
+                Gizlendiğinde konu detayındaki &ldquo;Ses Kayıtları&rdquo; sekmesi ve yükleme formu tamamen gizlenir.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={toggleAudioHidden}
+              className={`rounded-xl px-4 py-2 font-bold text-white ${
+                audioHidden ? 'bg-rose-600 hover:bg-rose-700' : 'bg-clinic-teal hover:bg-emerald-800'
+              }`}
+            >
+              {audioHidden ? 'Ses Kaydı Gizli (Göster)' : 'Ses Kaydı Görünür (Gizle)'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div>
+              <div className="font-bold text-stone-900 dark:text-stone-100">
+                Siteyi Admin Dışında Herkese Kapat
+              </div>
+              <div className="text-stone-500">
+                Açıldığında normal kullanıcılar ve anonim ziyaretçiler siteye erişemez; yalnız admin girişi çalışır.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={toggleMaintenanceAdminOnly}
+              className={`rounded-xl px-4 py-2 font-bold text-white ${
+                maintenanceAdminOnly ? 'bg-rose-600 hover:bg-rose-700' : 'bg-stone-600 hover:bg-stone-700'
+              }`}
+            >
+              {maintenanceAdminOnly ? 'Site Kilitli (Herkese Aç)' : 'Site Açık (Admin Harici Kapat)'}
+            </button>
+          </div>
+
+          <div className="space-y-2 rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-bold text-stone-900 dark:text-stone-100">
+                  Sınıf / Kayıt Davet Kodu
+                </div>
+                <div className="text-stone-500">
+                  Belirlendiğinde kayıt ekranında bu kod zorunlu olur.
+                </div>
+              </div>
+              <span
+                className={`rounded-lg px-2 py-0.5 font-semibold ${
+                  savedPasscode
+                    ? 'bg-emerald-100 text-clinic-teal dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : 'bg-stone-100 text-stone-500 dark:bg-stone-800 dark:text-stone-400'
+                }`}
+              >
+                {savedPasscode ? 'Kod Aktif' : 'Kod Yok'}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                maxLength={128}
+                value={passcodeDraft}
+                onChange={(e) => setPasscodeDraft(e.target.value)}
+                placeholder="Örn. sinif-kodu-2026"
+                className="min-w-[200px] flex-1 rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900"
+              />
+              <button
+                type="button"
+                onClick={() => savePasscodeSetting(passcodeDraft)}
+                className="rounded-xl bg-clinic-teal px-4 py-2 font-bold text-white hover:bg-emerald-800"
+              >
+                Kaydet
+              </button>
+              {savedPasscode && (
+                <button
+                  type="button"
+                  onClick={() => savePasscodeSetting('')}
+                  className="rounded-xl border border-stone-300 px-3 py-2 font-semibold text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+                >
+                  Kodu Kaldır
+                </button>
+              )}
+            </div>
+          </div>
+
           <form
             onSubmit={createUserByAdmin}
             className="rounded-2xl border border-stone-200 bg-white p-5 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface"
@@ -700,6 +986,88 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {tab === 'reports' && (
+        <div className="space-y-3">
+          {reports.length === 0 ? (
+            <div className="rounded-2xl border border-stone-200 bg-white p-6 text-xs text-stone-500 dark:border-stone-800 dark:bg-clinic-darkSurface">
+              Henüz gönderilmiş uyar-kaldır veya içerik bildirimi bulunmuyor.
+            </div>
+          ) : (
+            reports.map((r) => (
+              <div
+                key={r.id}
+                className="rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-stone-800 dark:text-stone-100">#{r.id}</span>
+                    <span className="rounded-md bg-rose-100 px-2 py-0.5 font-semibold text-rose-800 dark:bg-rose-950/60 dark:text-rose-200">
+                      {r.category}
+                    </span>
+                    <span
+                      className={`rounded-md px-2 py-0.5 font-semibold ${
+                        r.status === 'open'
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
+                          : r.status === 'resolved'
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                            : 'bg-stone-100 text-stone-600 dark:bg-stone-800 dark:text-stone-300'
+                      }`}
+                    >
+                      {r.status === 'open' ? 'Açık' : r.status === 'resolved' ? 'Çözüldü' : 'Reddedildi'}
+                    </span>
+                    <span className="text-stone-400">
+                      {r.reporter_username ? `@${r.reporter_username}` : 'Anonim'} · {r.created_at}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {r.status !== 'resolved' && (
+                      <button
+                        type="button"
+                        onClick={() => updateReportStatus(r.id, 'resolved')}
+                        className="rounded-lg bg-clinic-teal px-2.5 py-1 font-semibold text-white hover:bg-emerald-800"
+                      >
+                        Çözüldü
+                      </button>
+                    )}
+                    {r.status !== 'dismissed' && (
+                      <button
+                        type="button"
+                        onClick={() => updateReportStatus(r.id, 'dismissed')}
+                        className="rounded-lg border border-stone-300 px-2.5 py-1 font-semibold text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:text-stone-200"
+                      >
+                        Reddet
+                      </button>
+                    )}
+                    {r.status !== 'open' && (
+                      <button
+                        type="button"
+                        onClick={() => updateReportStatus(r.id, 'open')}
+                        className="rounded-lg border border-stone-300 px-2.5 py-1 font-semibold text-stone-600 dark:border-stone-700 dark:text-stone-300"
+                      >
+                        Yeniden Aç
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {r.target_ref && (
+                  <div className="mt-2 font-semibold text-stone-700 dark:text-stone-200">
+                    Hedef: {r.target_ref}
+                  </div>
+                )}
+                <p className="mt-1.5 whitespace-pre-wrap leading-relaxed text-stone-700 dark:text-stone-300">
+                  {r.reason}
+                </p>
+                {r.contact_note && (
+                  <div className="mt-2 text-[11px] text-stone-500">
+                    İletişim: {r.contact_note}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
         </div>
       )}
     </div>

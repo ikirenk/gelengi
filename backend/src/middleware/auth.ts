@@ -14,7 +14,12 @@ declare global {
   }
 }
 
-export function loadUserWithRoles(db: Database.Database, userId: number): AuthUser | null {
+interface LoadedUserRecord {
+  user: AuthUser;
+  tokenVersion: number;
+}
+
+function loadUserRecord(db: Database.Database, userId: number): LoadedUserRecord | null {
   const user = db
     .prepare(
       `
@@ -23,6 +28,7 @@ export function loadUserWithRoles(db: Database.Database, userId: number): AuthUs
         u.username,
         u.selected_term_id,
         u.is_active,
+        u.token_version,
         t.code AS term_code,
         t.name AS term_name,
         t.kind AS term_kind
@@ -37,6 +43,7 @@ export function loadUserWithRoles(db: Database.Database, userId: number): AuthUs
         username: string;
         selected_term_id: number | null;
         is_active: number;
+        token_version: number;
         term_code: string | null;
         term_name: string | null;
         term_kind: 'donem' | 'staj' | null;
@@ -49,21 +56,35 @@ export function loadUserWithRoles(db: Database.Database, userId: number): AuthUs
     .all(userId) as UserRoleRow[];
 
   return {
-    id: user.id,
-    username: user.username,
-    selected_term_id: user.selected_term_id,
-    selected_term:
-      user.selected_term_id && user.term_code && user.term_name && user.term_kind
-        ? {
-            id: user.selected_term_id,
-            code: user.term_code,
-            name: user.term_name,
-            kind: user.term_kind,
-          }
-        : null,
-    roles,
-    isAdmin: roles.some((r) => r.role === 'admin'),
+    tokenVersion: user.token_version || 1,
+    user: {
+      id: user.id,
+      username: user.username,
+      selected_term_id: user.selected_term_id,
+      selected_term:
+        user.selected_term_id && user.term_code && user.term_name && user.term_kind
+          ? {
+              id: user.selected_term_id,
+              code: user.term_code,
+              name: user.term_name,
+              kind: user.term_kind,
+            }
+          : null,
+      roles,
+      isAdmin: roles.some((r) => r.role === 'admin'),
+    },
   };
+}
+
+export function loadUserWithRoles(db: Database.Database, userId: number): AuthUser | null {
+  return loadUserRecord(db, userId)?.user ?? null;
+}
+
+export function getUserTokenVersion(db: Database.Database, userId: number): number {
+  const row = db.prepare('SELECT token_version FROM users WHERE id = ?').get(userId) as
+    | { token_version: number }
+    | undefined;
+  return row?.token_version || 1;
 }
 
 export function createAuthMiddleware(db: Database.Database, config: AppConfig) {
@@ -87,7 +108,18 @@ export function createAuthMiddleware(db: Database.Database, config: AppConfig) {
       return next();
     }
 
-    req.user = loadUserWithRoles(db, payload.userId);
+    const rec = loadUserRecord(db, payload.userId);
+    if (
+      !rec ||
+      rec.user.id !== payload.userId ||
+      rec.user.username !== payload.username ||
+      rec.tokenVersion !== payload.tv
+    ) {
+      req.user = null;
+      return next();
+    }
+
+    req.user = rec.user;
     next();
   };
 }

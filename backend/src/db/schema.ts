@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   selected_term_id INTEGER REFERENCES terms(id) ON DELETE SET NULL,
   is_active INTEGER NOT NULL DEFAULT 1,
+  token_version INTEGER NOT NULL DEFAULT 1,
   kvkk_accepted_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -309,8 +310,22 @@ CREATE TABLE IF NOT EXISTS study_playlist_items (
   UNIQUE(playlist_id, item_type, item_id)
 );
 
+CREATE TABLE IF NOT EXISTS content_reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  category TEXT NOT NULL CHECK (category IN ('telif', 'kvkk', 'yanlis_bilgi', 'uygunsuz', 'diger')),
+  target_ref TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL,
+  contact_note TEXT NOT NULL DEFAULT '',
+  reporter_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'dismissed')),
+  admin_note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp);
 CREATE INDEX IF NOT EXISTS idx_flashcards_deck ON flashcards(deck_id);
 CREATE INDEX IF NOT EXISTS idx_topics_course ON topics(course_id);
 CREATE INDEX IF NOT EXISTS idx_change_requests_status ON change_requests(status, term_id);
+CREATE INDEX IF NOT EXISTS idx_content_reports_status ON content_reports(status, created_at);
 `;

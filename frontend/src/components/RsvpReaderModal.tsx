@@ -28,6 +28,7 @@ interface Props {
   topicId: number;
   tabKey: NoteReadingTab;
   topicTitle: string;
+  courseName?: string;
   tabLabel: string;
   markdown: string;
   onProgressChange?: (wordIndex: number, totalWords: number) => void;
@@ -217,6 +218,7 @@ export const RsvpReaderModal: React.FC<Props> = ({
   topicId,
   tabKey,
   topicTitle,
+  courseName,
   tabLabel,
   markdown,
   onProgressChange,
@@ -244,10 +246,13 @@ export const RsvpReaderModal: React.FC<Props> = ({
     (wordIdx: number) => {
       if (totalRef.current <= 0) return;
       const clamped = Math.max(0, Math.min(totalRef.current - 1, wordIdx));
-      saveTopicRsvpProgress(topicId, tabKey, clamped, totalRef.current);
+      saveTopicRsvpProgress(topicId, tabKey, clamped, totalRef.current, {
+        topicTitle,
+        courseName,
+      });
       onProgressChangeRef.current?.(clamped, totalRef.current);
     },
-    [topicId, tabKey]
+    [topicId, tabKey, topicTitle, courseName]
   );
 
   // Modal açıldığında kaldığı kelimeyi yükle
@@ -392,6 +397,17 @@ export const RsvpReaderModal: React.FC<Props> = ({
     .map((t) => t.text)
     .join(' ');
   const orpParts = splitWordAtOrp(currentToken?.text || '');
+  const singleWordLen = (currentToken?.text || '').length;
+  const singleWordSizeClass =
+    singleWordLen <= 10
+      ? 'text-3xl sm:text-5xl'
+      : singleWordLen <= 14
+        ? 'text-2xl sm:text-4xl'
+        : singleWordLen <= 18
+          ? 'text-xl sm:text-3xl'
+          : singleWordLen <= 24
+            ? 'text-base sm:text-2xl'
+            : 'text-xs sm:text-xl';
 
   return (
     <div
@@ -457,23 +473,43 @@ export const RsvpReaderModal: React.FC<Props> = ({
               </div>
 
               {prefs.chunkSize === 1 ? (
-                <div className="grid w-full max-w-xl grid-cols-[1fr_auto_1fr] items-baseline font-mono text-3xl font-bold tracking-tight sm:text-5xl">
-                  <span className="truncate text-right text-stone-900 dark:text-stone-100">
-                    {orpParts.before}
-                  </span>
-                  <span
-                    className={
-                      prefs.orpHighlight
-                        ? 'text-clinic-amber dark:text-amber-400'
-                        : 'text-stone-900 dark:text-stone-100'
-                    }
+                singleWordLen <= 14 ? (
+                  <div
+                    className={`grid w-full max-w-xl grid-cols-[1fr_auto_1fr] items-baseline font-mono font-bold tracking-tight ${singleWordSizeClass}`}
                   >
-                    {orpParts.pivot}
-                  </span>
-                  <span className="truncate text-left text-stone-900 dark:text-stone-100">
-                    {orpParts.after}
-                  </span>
-                </div>
+                    <span className="whitespace-nowrap text-right text-stone-900 dark:text-stone-100">
+                      {orpParts.before}
+                    </span>
+                    <span
+                      className={
+                        prefs.orpHighlight
+                          ? 'text-clinic-amber dark:text-amber-400'
+                          : 'text-stone-900 dark:text-stone-100'
+                      }
+                    >
+                      {orpParts.pivot}
+                    </span>
+                    <span className="whitespace-nowrap text-left text-stone-900 dark:text-stone-100">
+                      {orpParts.after}
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    className={`inline-flex max-w-full flex-wrap items-baseline justify-center break-words font-mono font-bold tracking-tight ${singleWordSizeClass}`}
+                  >
+                    <span className="text-stone-900 dark:text-stone-100">{orpParts.before}</span>
+                    <span
+                      className={
+                        prefs.orpHighlight
+                          ? 'text-clinic-amber dark:text-amber-400'
+                          : 'text-stone-900 dark:text-stone-100'
+                      }
+                    >
+                      {orpParts.pivot}
+                    </span>
+                    <span className="text-stone-900 dark:text-stone-100">{orpParts.after}</span>
+                  </div>
+                )
               ) : (
                 <div className="flex max-w-xl flex-wrap items-baseline justify-center gap-3 font-mono text-2xl font-bold tracking-tight sm:text-4xl">
                   <span>

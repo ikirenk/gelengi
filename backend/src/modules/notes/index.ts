@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { ModuleContext } from '../../types.js';
 import { hasTermRole, primaryRoleLabel, requireAuth } from '../../middleware/auth.js';
@@ -26,6 +26,13 @@ const sharePersonalSchema = z.object({
 
 const minutesSchema = z.object({
   minutes: z.number().int().min(1).max(180),
+});
+
+const contentReportSchema = z.object({
+  category: z.enum(['telif', 'kvkk', 'yanlis_bilgi', 'uygunsuz', 'diger']),
+  target_ref: z.string().trim().max(200).optional().default(''),
+  reason: z.string().trim().min(10, 'Bildirim açıklaması en az 10 karakter olmalı.').max(2000),
+  contact_note: z.string().trim().max(200).optional().default(''),
 });
 
 const bookmarkToggleSchema = z.object({
@@ -123,8 +130,61 @@ const backupImportSchema = z.object({
     .default([]),
 });
 
-export function createNotesRouter({ db }: ModuleContext): Router {
+export function createNotesRouter({ db, config }: ModuleContext): Router {
   const router = Router();
+  const reportRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+  const reportLimiter = (req: Request, res: Response, next: NextFunction) => {
+    if (config.nodeEnv === 'test') return next();
+    const now = Date.now();
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const current = reportRateBuckets.get(ip);
+    const windowMs = 15 * 60 * 1000;
+    if (!current || current.resetAt <= now) {
+      reportRateBuckets.set(ip, { count: 1, resetAt: now + windowMs });
+      if (reportRateBuckets.size > 5000) {
+        for (const [k, v] of reportRateBuckets) {
+          if (v.resetAt <= now) reportRateBuckets.delete(k);
+        }
+      }
+      return next();
+    }
+    if (current.count >= 10) {
+      return res.status(429).json({
+        error: 'Çok fazla bildirim gönderildi. Lütfen biraz sonra tekrar deneyin.',
+      });
+    }
+    current.count += 1;
+    return next();
+  };
+
+  router.post('/reports', reportLimiter, (req, res) => {
+    const parsed = contentReportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz bildirim.' });
+    }
+    const { category, target_ref, reason, contact_note } = parsed.data;
+    const info = db
+      .prepare(
+        `
+        INSERT INTO content_reports (category, target_ref, reason, contact_note, reporter_user_id)
+        VALUES (?, ?, ?, ?, ?)
+      `
+      )
+      .run(category, target_ref, reason, contact_note, req.user?.id ?? null);
+
+    const reportId = Number(info.lastInsertRowid);
+    logAudit(db, {
+      action: 'report.created',
+      actorId: req.user?.id ?? null,
+      actorRole: primaryRoleLabel(req.user),
+      targetType: 'content_report',
+      targetId: reportId,
+      meta: { category },
+    });
+
+    res.status(201).json({ ok: true, id: reportId });
+  });
 
   router.get('/topics/:id/personal', requireAuth, (req, res) => {
     const topicId = Number(req.params.id);

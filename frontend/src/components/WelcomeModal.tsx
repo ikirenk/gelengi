@@ -52,6 +52,8 @@ export const WelcomeModal: React.FC<Props> = ({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [inviteOnly, setInviteOnly] = useState(false);
+  const [passcodeRequired, setPasscodeRequired] = useState(false);
+  const [regPasscode, setRegPasscode] = useState('');
   const [kvkkAccepted, setKvkkAccepted] = useState(false);
   const [legalOpen, setLegalOpen] = useState(false);
 
@@ -72,10 +74,14 @@ export const WelcomeModal: React.FC<Props> = ({
   useEffect(() => {
     if (!open) return;
     setKvkkAccepted(false);
+    setRegPasscode('');
     setError(null);
-    apiFetch<{ invite_only: boolean }>('/api/auth/registration-status')
+    apiFetch<{ invite_only: boolean; registration_passcode_required?: boolean }>(
+      '/api/auth/registration-status'
+    )
       .then((d) => {
         setInviteOnly(Boolean(d.invite_only));
+        setPasscodeRequired(Boolean(d.registration_passcode_required));
         if (d.invite_only) setMode('login');
       })
       .catch(() => undefined);
@@ -111,6 +117,7 @@ export const WelcomeModal: React.FC<Props> = ({
               username,
               password,
               selected_term_id: selectedTermId === '' ? null : Number(selectedTermId),
+              ...(passcodeRequired ? { registration_passcode: regPasscode.trim() } : {}),
               kvkk_accepted: kvkkAccepted,
             };
       const data = await apiFetch<{ user: User; token: string }>(path, {
@@ -262,6 +269,23 @@ export const WelcomeModal: React.FC<Props> = ({
                         ))}
                       </select>
                     </div>
+
+                    {passcodeRequired && (
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-stone-600 dark:text-stone-300">
+                          Sınıf / Davet Kodu
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          maxLength={128}
+                          value={regPasscode}
+                          onChange={(e) => setRegPasscode(e.target.value)}
+                          placeholder="Sınıfta paylaşılan kodu girin"
+                          className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm outline-none focus:border-clinic-teal dark:border-stone-700 dark:bg-stone-900"
+                        />
+                      </div>
+                    )}
 
                     <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-stone-200 bg-white p-2.5 text-[11px] leading-relaxed text-stone-700 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300">
                       <input

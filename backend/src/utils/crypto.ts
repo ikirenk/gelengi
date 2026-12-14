@@ -23,6 +23,7 @@ export function verifyPassword(password: string, stored: string): boolean {
 export interface SessionPayload {
   userId: number;
   username: string;
+  tv: number;
   exp: number;
 }
 
@@ -52,7 +53,14 @@ export function verifyToken(token: string, secret: string): SessionPayload | nul
   }
   try {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
-    if (!parsed.userId || !parsed.username || parsed.exp < Math.floor(Date.now() / 1000)) {
+    if (
+      !parsed.userId ||
+      !parsed.username ||
+      typeof parsed.tv !== 'number' ||
+      !Number.isInteger(parsed.tv) ||
+      parsed.tv < 1 ||
+      parsed.exp < Math.floor(Date.now() / 1000)
+    ) {
       return null;
     }
     return parsed;

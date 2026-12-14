@@ -35,6 +35,9 @@ export function openDatabase(dbPath: string): Database.Database {
   if (!userCols.some((c) => c.name === 'kvkk_accepted_at')) {
     db.exec("ALTER TABLE users ADD COLUMN kvkk_accepted_at TEXT NOT NULL DEFAULT ''");
   }
+  if (!userCols.some((c) => c.name === 'token_version')) {
+    db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1');
+  }
 
   const topicCols = db.prepare('PRAGMA table_info(topics)').all() as Array<{ name: string }>;
   if (!topicCols.some((c) => c.name === 'lesson_date')) {

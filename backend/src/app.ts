@@ -28,6 +28,16 @@ export function createApp(config: AppConfig, customDb?: Database.Database): AppI
   pruneOldAuditLogs(db, config.logRetentionDays);
 
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), microphone=(self)');
+    next();
+  });
 
   app.use(
     cors({
@@ -78,13 +88,20 @@ export function createApp(config: AppConfig, customDb?: Database.Database): AppI
   });
 
   app.use('/api', (req, res, next) => {
-    if (req.path === '/health' || req.path.startsWith('/auth/')) {
+    if (req.path === '/health' || req.path.startsWith('/auth/') || req.path === '/notes/reports') {
       return next();
     }
-    const setting = db
-      .prepare("SELECT value FROM app_settings WHERE key = 'test_mode_invite_only'")
-      .get() as { value: string } | undefined;
-    if (setting?.value === '1' && !req.user) {
+    const settings = db
+      .prepare("SELECT key, value FROM app_settings WHERE key IN ('test_mode_invite_only', 'maintenance_admin_only')")
+      .all() as Array<{ key: string; value: string }>;
+    const settingMap = new Map(settings.map((r) => [r.key, r.value]));
+    if (settingMap.get('maintenance_admin_only') === '1' && !req.user?.isAdmin) {
+      return res.status(503).json({
+        error: 'Site şu anda yalnızca yönetici erişimine açıktır.',
+        maintenance_admin_only: true,
+      });
+    }
+    if (settingMap.get('test_mode_invite_only') === '1' && !req.user) {
       return res.status(401).json({
         error: 'Test modu aktif: Uygulamayı kullanmak için hesabınızla giriş yapmalısınız.',
         test_mode: true,

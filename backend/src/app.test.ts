@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from './app.js';
 import type { AppConfig } from './config.js';
 import { parseExamPeriod } from './utils/examPeriod.js';
+import { signToken } from './utils/crypto.js';
 
 let tmpDir: string;
 let app: ReturnType<typeof createApp>['app'];
@@ -629,6 +630,119 @@ describe('Gelengi API entegrasyon testleri', () => {
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ test_mode_invite_only: false });
 
+    // Güvenlik başlıkları ve gizlenen ses kaydı API koruması
+    const healthSecRes = await request(app).get('/api/health');
+    expect(healthSecRes.status).toBe(200);
+    expect(healthSecRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(healthSecRes.headers['x-frame-options']).toBe('DENY');
+    expect(healthSecRes.headers['x-powered-by']).toBeUndefined();
+
+    // Admin ses kaydı yükleme gizleme ayarını açıp kapatabilmeli; kapalıyken API reddetmeli
+    const audioHideOn = await request(app)
+      .patch('/api/admin/settings')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ audio_upload_hidden: true });
+    expect(audioHideOn.status).toBe(200);
+    expect(audioHideOn.body.audio_upload_hidden).toBe(true);
+
+    const statusHidden = await request(app).get('/api/auth/registration-status');
+    expect(statusHidden.status).toBe(200);
+    expect(statusHidden.body.audio_upload_hidden).toBe(true);
+
+    const hiddenAudioList = await request(app).get('/api/audio/topics/1/audio');
+    expect(hiddenAudioList.status).toBe(200);
+    expect(hiddenAudioList.body.recordings).toEqual([]);
+
+    const hiddenAudioUpload = await request(app)
+      .post('/api/audio/topics/1/audio')
+      .attach('file', Buffer.from('fake'), { filename: 'ders.mp3', contentType: 'audio/mpeg' });
+    expect(hiddenAudioUpload.status).toBe(403);
+
+    const audioHideOff = await request(app)
+      .patch('/api/admin/settings')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ audio_upload_hidden: false });
+    expect(audioHideOff.status).toBe(200);
+    expect(audioHideOff.body.audio_upload_hidden).toBe(false);
+
+    // Sınıf / kayıt davet kodu ayarlandığında doğru kodu girmeyen kayıt olamaz
+    const setCodeRes = await request(app)
+      .patch('/api/admin/settings')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ registration_passcode: 'sinif-2026' });
+    expect(setCodeRes.status).toBe(200);
+    expect(setCodeRes.body.registration_passcode).toBe('sinif-2026');
+
+    const codeStatusRes = await request(app).get('/api/auth/registration-status');
+    expect(codeStatusRes.status).toBe(200);
+    expect(codeStatusRes.body.registration_passcode_required).toBe(true);
+    expect(codeStatusRes.body.registration_passcode).toBeUndefined();
+
+    const wrongCodeReg = await request(app).post('/api/auth/register').send({
+      username: 'davetsiz_kullanici',
+      password: 'guclu-parola-123',
+      registration_passcode: 'yanlis-kod',
+      kvkk_accepted: true,
+    });
+    expect(wrongCodeReg.status).toBe(403);
+
+    const rightCodeReg = await request(app).post('/api/auth/register').send({
+      username: 'davetli_kullanici',
+      password: 'guclu-parola-123',
+      registration_passcode: 'sinif-2026',
+      kvkk_accepted: true,
+    });
+    expect(rightCodeReg.status).toBe(201);
+
+    await request(app)
+      .delete(`/api/admin/users/${rightCodeReg.body.user.id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+
+    const clearCodeRes = await request(app)
+      .patch('/api/admin/settings')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ registration_passcode: '' });
+    expect(clearCodeRes.status).toBe(200);
+    expect(clearCodeRes.body.registration_passcode).toBe('');
+
+    const clearedStatusRes = await request(app).get('/api/auth/registration-status');
+    expect(clearedStatusRes.status).toBe(200);
+    expect(clearedStatusRes.body.registration_passcode_required).toBe(false);
+
+    // Siteyi admin dışında herkese kapatma kilidi
+    const studentToken = await loginAs('demo_ogrenci');
+    const maintOn = await request(app)
+      .patch('/api/admin/settings')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ maintenance_admin_only: true });
+    expect(maintOn.status).toBe(200);
+    expect(maintOn.body.maintenance_admin_only).toBe(true);
+
+    const anonBlocked = await request(app).get('/api/curriculum/terms');
+    expect(anonBlocked.status).toBe(503);
+
+    const studentBlocked = await request(app)
+      .get('/api/curriculum/terms')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(studentBlocked.status).toBe(503);
+
+    const adminAllowed = await request(app)
+      .get('/api/curriculum/terms')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(adminAllowed.status).toBe(200);
+
+    const maintOff = await request(app)
+      .patch('/api/admin/settings')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ maintenance_admin_only: false });
+    expect(maintOff.status).toBe(200);
+    expect(maintOff.body.maintenance_admin_only).toBe(false);
+
+    const studentRestored = await request(app)
+      .get('/api/curriculum/terms')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(studentRestored.status).toBe(200);
+
     const delYeniAdmin = await request(app)
       .delete(`/api/admin/users/${yeniAdminId}`)
       .set('Authorization', `Bearer ${adminToken}`);
@@ -1087,5 +1201,103 @@ describe('Gelengi API entegrasyon testleri', () => {
     expect(row1.canonical_topic_id).toBe(part1Id);
     expect(row2.canonical_topic_id).toBe(part1Id);
     expect(row1.sibling_topic_ids).toEqual([part1Id, part2Id]);
+  });
+
+  it('token kullanıcı sahipliği/sürümü doğrular, çıkışta geçersiz kılar, hesap kalıcı siler ve içerik bildirir', async () => {
+    const adminToken = await loginAs('demo_admin');
+
+    // Yeni kullanıcı kaydet
+    const reg = await request(app).post('/api/auth/register').send({
+      username: 'silinecek_ogrenci',
+      password: 'parola-1234',
+      selected_term_id: 4,
+      kvkk_accepted: true,
+    });
+    expect(reg.status).toBe(201);
+    const userId = reg.body.user.id as number;
+    const token1 = reg.body.token as string;
+
+    // Kullanıcı adı eşleşmeyen token reddedilir (kullanıcıya ait değil)
+    const mismatchedToken = signToken(
+      { userId, username: 'baska_kullanici', tv: 1 },
+      'test-session-secret-only'
+    );
+    const mismatchMe = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${mismatchedToken}`);
+    expect(mismatchMe.status).toBe(200);
+    expect(mismatchMe.body.user).toBeNull();
+
+    // Çıkış yapınca token_version artar ve eski token artık geçersiz olur
+    const logoutRes = await request(app)
+      .post('/api/auth/logout')
+      .set('Authorization', `Bearer ${token1}`);
+    expect(logoutRes.status).toBe(200);
+
+    const oldTokenMe = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${token1}`);
+    expect(oldTokenMe.status).toBe(200);
+    expect(oldTokenMe.body.user).toBeNull();
+
+    const oldTokenProtected = await request(app)
+      .delete('/api/auth/account')
+      .set('Authorization', `Bearer ${token1}`)
+      .send({ password: 'parola-1234' });
+    expect(oldTokenProtected.status).toBe(401);
+
+    // Tekrar giriş yapıp kendi hesabını kalıcı silme
+    const relogin = await request(app).post('/api/auth/login').send({
+      username: 'silinecek_ogrenci',
+      password: 'parola-1234',
+    });
+    expect(relogin.status).toBe(200);
+    const token2 = relogin.body.token as string;
+
+    const wrongDel = await request(app)
+      .delete('/api/auth/account')
+      .set('Authorization', `Bearer ${token2}`)
+      .send({ password: 'yanlis-parola' });
+    expect(wrongDel.status).toBe(401);
+
+    const okDel = await request(app)
+      .delete('/api/auth/account')
+      .set('Authorization', `Bearer ${token2}`)
+      .send({ password: 'parola-1234' });
+    expect(okDel.status).toBe(200);
+
+    const afterDelLogin = await request(app).post('/api/auth/login').send({
+      username: 'silinecek_ogrenci',
+      password: 'parola-1234',
+    });
+    expect(afterDelLogin.status).toBe(401);
+
+    const afterDelMe = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${token2}`);
+    expect(afterDelMe.body.user).toBeNull();
+
+    // İçerik bildirme (uyar-kaldır) ve admin tarafından çözme
+    const reportRes = await request(app).post('/api/notes/reports').send({
+      category: 'telif',
+      target_ref: 'D4-GC Meme Hastalıkları Ek Not',
+      reason: 'Slayt görselinin telif sebebiyle yayından kaldırılmasını talep ediyorum.',
+      contact_note: 'bildirim@ornek.local',
+    });
+    expect(reportRes.status).toBe(201);
+    const reportId = reportRes.body.id as number;
+
+    const listReports = await request(app)
+      .get('/api/admin/reports')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(listReports.status).toBe(200);
+    expect(listReports.body.reports.some((r: { id: number }) => r.id === reportId)).toBe(true);
+
+    const resolveReport = await request(app)
+      .patch(`/api/admin/reports/${reportId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'resolved', admin_note: 'İçerik kaldırıldı.' });
+    expect(resolveReport.status).toBe(200);
+    expect(resolveReport.body.report.status).toBe('resolved');
   });
 });

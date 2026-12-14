@@ -19,16 +19,22 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [inviteOnly, setInviteOnly] = useState(false);
+  const [passcodeRequired, setPasscodeRequired] = useState(false);
+  const [regPasscode, setRegPasscode] = useState('');
   const [kvkkAccepted, setKvkkAccepted] = useState(false);
   const [legalOpen, setLegalOpen] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setKvkkAccepted(false);
+    setRegPasscode('');
     setError('');
-    apiFetch<{ invite_only: boolean }>('/api/auth/registration-status')
+    apiFetch<{ invite_only: boolean; registration_passcode_required?: boolean }>(
+      '/api/auth/registration-status'
+    )
       .then((d) => {
         setInviteOnly(Boolean(d.invite_only));
+        setPasscodeRequired(Boolean(d.registration_passcode_required));
         if (d.invite_only) setMode('login');
       })
       .catch(() => undefined);
@@ -60,6 +66,7 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
               username,
               password,
               selected_term_id: selectedTermId === '' ? null : Number(selectedTermId),
+              ...(passcodeRequired ? { registration_passcode: regPasscode.trim() } : {}),
               kvkk_accepted: kvkkAccepted,
             }
           : { username, password };
@@ -151,6 +158,23 @@ export const AuthModal: React.FC<Props> = ({ open, onClose, onAuthenticated }) =
                   ))}
                 </select>
               </div>
+
+              {passcodeRequired && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-stone-700 dark:text-stone-300">
+                    Sınıf / Davet Kodu
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={128}
+                    value={regPasscode}
+                    onChange={(e) => setRegPasscode(e.target.value)}
+                    placeholder="Sınıfta paylaşılan kodu girin"
+                    className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-900"
+                  />
+                </div>
+              )}
 
               <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-stone-200 bg-stone-50 p-2.5 text-[11px] leading-relaxed text-stone-700 dark:border-stone-700 dark:bg-stone-900/60 dark:text-stone-300">
                 <input

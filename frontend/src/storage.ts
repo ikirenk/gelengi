@@ -362,9 +362,22 @@ export interface TopicRsvpEntry {
 }
 
 export interface TopicReadingProgress {
+  topicTitle?: string;
+  courseName?: string;
+  lastOpenedAt?: number;
   lastTab?: NoteReadingTab;
   scrollByTab?: Partial<Record<NoteReadingTab, TopicScrollEntry>>;
   rsvpByTab?: Partial<Record<NoteReadingTab, TopicRsvpEntry>>;
+}
+
+export interface LastStudiedTopic {
+  topicId: number;
+  topicTitle: string;
+  courseName?: string;
+  lastTab: NoteReadingTab;
+  scrollPct: number | null;
+  rsvpPct: number | null;
+  updatedAt: number;
 }
 
 export interface RsvpPrefs {
@@ -390,7 +403,7 @@ function loadReadingProgressMap(): Record<string, TopicReadingProgress> {
 }
 
 function getLatestEntryTimestamp(entry: TopicReadingProgress): number {
-  let latest = 0;
+  let latest = entry.lastOpenedAt || 0;
   for (const v of Object.values(entry.scrollByTab || {})) {
     if (v && v.updatedAt > latest) latest = v.updatedAt;
   }
@@ -425,11 +438,28 @@ export function getTopicReadingProgress(topicId: number): TopicReadingProgress {
   return map[String(topicId)] || {};
 }
 
+export function recordTopicOpened(
+  topicId: number,
+  meta: { topicTitle: string; courseName?: string }
+): void {
+  const map = loadReadingProgressMap();
+  const key = String(topicId);
+  const current = map[key] || {};
+  map[key] = {
+    ...current,
+    topicTitle: meta.topicTitle || current.topicTitle,
+    courseName: meta.courseName ?? current.courseName,
+    lastOpenedAt: Date.now(),
+  };
+  persistReadingProgressMap(map);
+}
+
 export function saveTopicScrollProgress(
   topicId: number,
   tab: NoteReadingTab,
   scrollY: number,
-  ratio: number
+  ratio: number,
+  meta?: { topicTitle?: string; courseName?: string }
 ): void {
   const map = loadReadingProgressMap();
   const key = String(topicId);
@@ -438,6 +468,8 @@ export function saveTopicScrollProgress(
   const clampedRatio = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
   map[key] = {
     ...current,
+    topicTitle: meta?.topicTitle || current.topicTitle,
+    courseName: meta?.courseName ?? current.courseName,
     lastTab: tab,
     scrollByTab: {
       ...(current.scrollByTab || {}),
@@ -469,7 +501,8 @@ export function saveTopicRsvpProgress(
   topicId: number,
   tab: NoteReadingTab,
   wordIndex: number,
-  totalWords: number
+  totalWords: number,
+  meta?: { topicTitle?: string; courseName?: string }
 ): void {
   const map = loadReadingProgressMap();
   const key = String(topicId);
@@ -478,6 +511,8 @@ export function saveTopicRsvpProgress(
   const safeIdx = Math.max(0, Math.min(safeTotal - 1, Math.round(wordIndex)));
   map[key] = {
     ...current,
+    topicTitle: meta?.topicTitle || current.topicTitle,
+    courseName: meta?.courseName ?? current.courseName,
     lastTab: tab,
     rsvpByTab: {
       ...(current.rsvpByTab || {}),
@@ -489,6 +524,49 @@ export function saveTopicRsvpProgress(
     },
   };
   persistReadingProgressMap(map);
+}
+
+export function getLastStudiedTopic(): LastStudiedTopic | null {
+  const map = loadReadingProgressMap();
+  let bestId: number | null = null;
+  let bestEntry: TopicReadingProgress | null = null;
+  let bestTs = 0;
+
+  for (const [key, entry] of Object.entries(map)) {
+    const id = Number(key);
+    if (!Number.isInteger(id) || id <= 0 || !entry) continue;
+    const ts = getLatestEntryTimestamp(entry);
+    if (ts > bestTs) {
+      bestTs = ts;
+      bestId = id;
+      bestEntry = entry;
+    }
+  }
+
+  if (bestId === null || !bestEntry || bestTs <= 0) return null;
+
+  const lastTab: NoteReadingTab = bestEntry.lastTab || 'ozet';
+  const scrollEntry = bestEntry.scrollByTab?.[lastTab];
+  const scrollPct =
+    scrollEntry && scrollEntry.scrollY >= 180
+      ? Math.max(1, Math.min(99, Math.round(scrollEntry.ratio * 100)))
+      : null;
+
+  const rsvpEntry = bestEntry.rsvpByTab?.[lastTab];
+  const rsvpPct =
+    rsvpEntry && rsvpEntry.totalWords > 1 && rsvpEntry.wordIndex > 0
+      ? Math.max(1, Math.min(100, Math.round((rsvpEntry.wordIndex / (rsvpEntry.totalWords - 1)) * 100)))
+      : null;
+
+  return {
+    topicId: bestId,
+    topicTitle: bestEntry.topicTitle || `Konu #${bestId}`,
+    courseName: bestEntry.courseName,
+    lastTab,
+    scrollPct,
+    rsvpPct,
+    updatedAt: bestTs,
+  };
 }
 
 export function getRsvpPrefs(): RsvpPrefs {

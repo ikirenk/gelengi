@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import type { ModuleContext } from '../../types.js';
 import { primaryRoleLabel } from '../../middleware/auth.js';
@@ -19,19 +19,35 @@ const ALLOWED_AUDIO_MIMES = new Set([
   'audio/aac',
   'audio/ogg',
   'audio/webm',
-  'application/octet-stream',
 ]);
+
+const ALLOWED_AUDIO_EXTS = new Set(['.mp3', '.m4a', '.wav', '.ogg', '.webm', '.aac', '.mp4']);
+
+function isAudioHidden(db: ModuleContext['db']): boolean {
+  const row = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'audio_upload_hidden'")
+    .get() as { value: string } | undefined;
+  return row?.value === '1';
+}
 
 export function createAudioRouter({ db, config }: ModuleContext): Router {
   const router = Router();
   fs.mkdirSync(config.audioDir, { recursive: true });
   const provider = createTranscriptionProvider(config);
 
+  const rejectIfAudioHidden = (req: Request, res: Response, next: NextFunction) => {
+    if (isAudioHidden(db) && !req.user?.isAdmin) {
+      return res.status(403).json({ error: 'Ses kaydı özelliği yönetici tarafından kapatılmıştır.' });
+    }
+    return next();
+  };
+
   const storage = multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, config.audioDir),
     filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname).replace(/[^a-zA-Z0-9.]/g, '') || '.audio';
-      cb(null, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`);
+      const rawExt = path.extname(file.originalname).toLowerCase();
+      const safeExt = ALLOWED_AUDIO_EXTS.has(rawExt) ? rawExt : '.mp3';
+      cb(null, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${safeExt}`);
     },
   });
 
@@ -39,15 +55,21 @@ export function createAudioRouter({ db, config }: ModuleContext): Router {
     storage,
     limits: { fileSize: 50 * 1024 * 1024 },
     fileFilter: (_req, file, cb) => {
-      if (ALLOWED_AUDIO_MIMES.has(file.mimetype) || file.mimetype.startsWith('audio/')) {
+      const rawExt = path.extname(file.originalname).toLowerCase();
+      const mimeOk = ALLOWED_AUDIO_MIMES.has(file.mimetype) || file.mimetype.startsWith('audio/');
+      const extOk = !rawExt || ALLOWED_AUDIO_EXTS.has(rawExt);
+      if (mimeOk && extOk) {
         cb(null, true);
       } else {
-        cb(new Error('Yalnızca ses dosyaları yüklenebilir (mp3, m4a, wav, ogg, webm).'));
+        cb(new Error('Yalnızca ses dosyaları yüklenebilir (mp3, m4a, wav, ogg, webm, aac, mp4).'));
       }
     },
   });
 
   router.get('/topics/:id/audio', (req, res) => {
+    if (isAudioHidden(db) && !req.user?.isAdmin) {
+      return res.json({ recordings: [] });
+    }
     const topicId = Number(req.params.id);
     const recordings = db
       .prepare(
@@ -62,7 +84,7 @@ export function createAudioRouter({ db, config }: ModuleContext): Router {
     res.json({ recordings });
   });
 
-  router.post('/topics/:id/audio', upload.single('file'), (req, res) => {
+  router.post('/topics/:id/audio', rejectIfAudioHidden, upload.single('file'), (req, res) => {
     const topicId = Number(req.params.id);
     const topic = db.prepare('SELECT id, title FROM topics WHERE id = ?').get(topicId) as
       | { id: number; title: string }
@@ -125,7 +147,7 @@ export function createAudioRouter({ db, config }: ModuleContext): Router {
     res.status(201).json({ recording });
   });
 
-  router.get('/audio/:id/stream', (req, res) => {
+  router.get('/audio/:id/stream', rejectIfAudioHidden, (req, res) => {
     const id = Number(req.params.id);
     const rec = db
       .prepare('SELECT stored_path, mime_type, original_filename FROM audio_recordings WHERE id = ?')
@@ -138,11 +160,14 @@ export function createAudioRouter({ db, config }: ModuleContext): Router {
     if (!fs.existsSync(fullPath)) {
       return res.status(404).json({ error: 'Ses dosyası diskte bulunamadı.' });
     }
+    const ext = path.extname(fullPath);
     res.setHeader('Content-Type', rec.mime_type || 'audio/mpeg');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `inline; filename="recording${ext}"`);
     res.sendFile(fullPath);
   });
 
-  router.post('/audio/:id/transcribe', async (req, res) => {
+  router.post('/audio/:id/transcribe', rejectIfAudioHidden, async (req, res) => {
     const id = Number(req.params.id);
     const rec = db
       .prepare(

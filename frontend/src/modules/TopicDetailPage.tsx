@@ -37,6 +37,7 @@ import {
   getTopicReadingProgress,
   recordAnonActivity,
   recordAnonMistake,
+  recordTopicOpened,
   saveTopicScrollProgress,
   setAnonOralSm2State,
   setAnonSm2State,
@@ -60,6 +61,7 @@ interface Props {
   topicId: number;
   user: User | null;
   backLabel?: string;
+  audioUploadHidden?: boolean;
   onBack: () => void;
 }
 
@@ -86,6 +88,7 @@ export const TopicDetailPage: React.FC<Props> = ({
   topicId,
   user,
   backLabel = 'Ders Programına Dön',
+  audioUploadHidden = false,
   onBack,
 }) => {
   const [topic, setTopic] = useState<TopicDetail | null>(null);
@@ -167,7 +170,9 @@ export const TopicDetailPage: React.FC<Props> = ({
       const [eRes, sRes, aRes] = await Promise.all([
         apiFetch<{ notes: ExtraNote[] }>(`/api/notes/topics/${canonicalId}/extra`),
         apiFetch<{ notes: SharedTopicNote[] }>(`/api/notes/topics/${canonicalId}/shared-notes`),
-        apiFetch<{ recordings: AudioRecording[] }>(`/api/audio/topics/${canonicalId}/audio`),
+        audioUploadHidden
+          ? Promise.resolve({ recordings: [] as AudioRecording[] })
+          : apiFetch<{ recordings: AudioRecording[] }>(`/api/audio/topics/${canonicalId}/audio`),
       ]);
       setTopic(tRes.topic);
       setFlashcards(tRes.flashcards);
@@ -226,12 +231,13 @@ export const TopicDetailPage: React.FC<Props> = ({
     loadAll().catch(() => undefined);
   }, [topicId, user]);
 
-  // Konu yüklendiğinde son aktif sekmeyi geri yükle
+  // Konu yüklendiğinde son aktif sekmeyi geri yükle ve son çalışılan konu olarak kaydet
   useEffect(() => {
     if (!topic) return;
     if (restoredTopicRef.current === topic.id) return;
     restoredTopicRef.current = topic.id;
     const saved = getTopicReadingProgress(topic.id);
+    recordTopicOpened(topic.id, { topicTitle: topic.title, courseName: topic.course_name });
     if (saved.lastTab) {
       if (saved.lastTab === 'sozlu' && topic.term_kind !== 'staj') {
         setTab('ozet');
@@ -317,6 +323,12 @@ export const TopicDetailPage: React.FC<Props> = ({
     };
   }, [topic?.id, tab]);
 
+  useEffect(() => {
+    if (audioUploadHidden && tab === 'ses') {
+      setTab('ozet');
+    }
+  }, [audioUploadHidden, tab]);
+
   // Okurken kalınan kaydırma konumunu periyodik ve çıkışta kaydet
   useEffect(() => {
     if (!topic || !isNoteReadingTab(tab) || rsvpOpen) return;
@@ -333,7 +345,10 @@ export const TopicDetailPage: React.FC<Props> = ({
     const persistCurrent = () => {
       if (restoringScrollRef.current || !didUserScroll) return;
       const y = window.scrollY;
-      saveTopicScrollProgress(activeTopicId, activeTab, y, computeRatio(y));
+      saveTopicScrollProgress(activeTopicId, activeTab, y, computeRatio(y), {
+        topicTitle: topic.title,
+        courseName: topic.course_name,
+      });
     };
 
     const onScroll = () => {
@@ -630,7 +645,7 @@ export const TopicDetailPage: React.FC<Props> = ({
     { id: 'super', label: 'Normal / Hızlı Özet' },
     ...(isStaj ? [{ id: 'sozlu' as TopicTab, label: 'Sözlü Özet / High-Yield' }] : []),
     { id: 'ek', label: `Kullanıcı Notları (${extraNotes.length + sharedNotes.length})` },
-    { id: 'ses', label: `Ses Kayıtları (${recordings.length})` },
+    ...(!audioUploadHidden ? [{ id: 'ses' as TopicTab, label: `Ses Kayıtları (${recordings.length})` }] : []),
     { id: 'kartlar', label: `Flashcardlar (${flashcards.length})` },
   ];
 
@@ -1084,7 +1099,7 @@ export const TopicDetailPage: React.FC<Props> = ({
             </div>
           )}
 
-          {tab === 'ses' && (
+          {!audioUploadHidden && tab === 'ses' && (
             <div className="space-y-4">
               <form
                 onSubmit={uploadAudio}
@@ -1644,6 +1659,7 @@ export const TopicDetailPage: React.FC<Props> = ({
           topicId={topic.id}
           tabKey={tab}
           topicTitle={topic.title}
+          courseName={topic.course_name}
           tabLabel={NOTE_TAB_LABELS[tab]}
           markdown={rsvpMarkdown}
           onProgressChange={(wordIndex, totalWords) => {

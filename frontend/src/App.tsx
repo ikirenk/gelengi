@@ -21,6 +21,7 @@ import { apiFetch, setStoredToken } from './api';
 import { AuthModal } from './components/AuthModal';
 import { AccountModal } from './components/AccountModal';
 import { ClinicalToolsModal } from './components/ClinicalToolsModal';
+import { ContentReportModal } from './components/ContentReportModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { InstallPrompt } from './components/InstallPrompt';
 import { LegalNoticeModal } from './components/LegalNoticeModal';
@@ -56,10 +57,13 @@ export function App() {
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [welcomeFocus, setWelcomeFocus] = useState<'auth' | 'install'>('auth');
   const [legalTab, setLegalTab] = useState<'kvkk' | 'disclaimer' | null>(null);
+  const [reportOpen, setReportOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [clinicalOpen, setClinicalOpen] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
   const [testMode, setTestMode] = useState(false);
+  const [maintenanceAdminOnly, setMaintenanceAdminOnly] = useState(false);
+  const [audioUploadHidden, setAudioUploadHidden] = useState(false);
   const [gateUser, setGateUser] = useState('');
   const [gatePass, setGatePass] = useState('');
   const [gateError, setGateError] = useState('');
@@ -102,16 +106,31 @@ export function App() {
     setTerms(d.terms);
   };
 
-  const checkRegistrationStatus = async (): Promise<boolean> => {
+  const checkRegistrationStatus = async (): Promise<{ inviteOnly: boolean; maintenanceAdminOnly: boolean }> => {
     try {
-      const d = await apiFetch<{ invite_only: boolean }>('/api/auth/registration-status');
+      const d = await apiFetch<{
+        invite_only: boolean;
+        audio_upload_hidden?: boolean;
+        maintenance_admin_only?: boolean;
+      }>('/api/auth/registration-status');
       const active = Boolean(d.invite_only);
+      const maint = Boolean(d.maintenance_admin_only);
       setTestMode(active);
-      return active;
+      setMaintenanceAdminOnly(maint);
+      setAudioUploadHidden(Boolean(d.audio_upload_hidden));
+      return { inviteOnly: active, maintenanceAdminOnly: maint };
     } catch {
-      return false;
+      return { inviteOnly: false, maintenanceAdminOnly: false };
     }
   };
+
+  useEffect(() => {
+    const onSettingsUpdated = () => {
+      checkRegistrationStatus().catch(() => undefined);
+    };
+    window.addEventListener('gelengi:settings-updated', onSettingsUpdated);
+    return () => window.removeEventListener('gelengi:settings-updated', onSettingsUpdated);
+  }, []);
 
   useEffect(() => {
     Promise.all([
@@ -126,8 +145,8 @@ export function App() {
         })
         .catch(() => null),
     ])
-      .then(([inviteOnlyActive, loggedUser]) => {
-        if (loggedUser || !inviteOnlyActive) {
+      .then(([statusFlags, loggedUser]) => {
+        if ((loggedUser && (!statusFlags.maintenanceAdminOnly || loggedUser.isAdmin)) || (!statusFlags.inviteOnly && !statusFlags.maintenanceAdminOnly)) {
           loadTerms().catch(() => undefined);
         }
       })
@@ -136,11 +155,11 @@ export function App() {
 
   useEffect(() => {
     if (!authChecked) return;
-    if (!user && !testMode && localStorage.getItem(ONBOARDED_KEY) !== '1') {
+    if (!user && !testMode && !maintenanceAdminOnly && localStorage.getItem(ONBOARDED_KEY) !== '1') {
       setWelcomeFocus('auth');
       setWelcomeOpen(true);
     }
-  }, [authChecked, user, testMode]);
+  }, [authChecked, user, testMode, maintenanceAdminOnly]);
 
   const activeTermId =
     (user?.selected_term_id && terms.some((t) => t.id === user.selected_term_id)
@@ -301,7 +320,8 @@ export function App() {
     ...(user?.isAdmin ? [{ id: 'admin' as NavTab, label: 'Admin', icon: ShieldAlert }] : []),
   ];
 
-  if (authChecked && testMode && !user) {
+  if (authChecked && ((maintenanceAdminOnly && !user?.isAdmin) || (testMode && !user))) {
+    const isAdminGate = maintenanceAdminOnly;
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-clinic-bg px-4 py-8 text-stone-900 dark:bg-clinic-darkBg dark:text-stone-100">
         <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 shadow-xl dark:border-stone-800 dark:bg-clinic-darkSurface">
@@ -309,15 +329,31 @@ export function App() {
             <img src="/logo.svg" alt="Gelengi" className="h-9 w-9" />
             <div>
               <h1 className="text-lg font-bold tracking-tight text-clinic-teal dark:text-emerald-400">
-                Gelengi — Test Modu
+                {isAdminGate ? 'Gelengi — Yalnızca Yönetici Erişimi' : 'Gelengi — Test Modu'}
               </h1>
               <p className="text-xs text-stone-500 dark:text-stone-400">
-                Anonim erişim kapalıdır; yalnızca kayıtlı hesaplar giriş yapabilir.
+                {isAdminGate
+                  ? 'Site şu anda yalnızca yönetici hesaplarına açıktır.'
+                  : 'Anonim erişim kapalıdır; yalnızca kayıtlı hesaplar giriş yapabilir.'}
               </p>
             </div>
           </div>
 
-          <form onSubmit={submitGateLogin} className="space-y-3">
+          {isAdminGate && user && !user.isAdmin ? (
+            <div className="space-y-3">
+              <p className="rounded-xl bg-amber-50 px-3 py-2.5 text-xs text-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
+                Giriş yaptığınız <strong>{user.username}</strong> hesabı yönetici yetkisine sahip değil. Yönetici hesabıyla devam etmek için çıkış yapın.
+              </p>
+              <button
+                type="button"
+                onClick={logout}
+                className="w-full rounded-xl bg-stone-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-stone-900 dark:bg-stone-700 dark:hover:bg-stone-600"
+              >
+                Çıkış Yap
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={submitGateLogin} className="space-y-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-stone-700 dark:text-stone-300">
                 Kullanıcı Adı
@@ -362,7 +398,8 @@ export function App() {
             >
               {gateBusy ? 'Giriş Yapılıyor...' : 'Giriş Yap'}
             </button>
-          </form>
+            </form>
+          )}
 
           <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-stone-200 pt-3 text-[11px] text-stone-500 dark:border-stone-800 dark:text-stone-400">
             <button
@@ -379,6 +416,13 @@ export function App() {
             >
               Sorumluluk Reddi
             </button>
+            <button
+              type="button"
+              onClick={() => setReportOpen(true)}
+              className="font-semibold text-rose-600 hover:underline dark:text-rose-400"
+            >
+              İçerik Bildir (Uyar-Kaldır)
+            </button>
           </div>
         </div>
 
@@ -387,6 +431,8 @@ export function App() {
           onClose={() => setLegalTab(null)}
           initialTab={legalTab || 'kvkk'}
         />
+
+        <ContentReportModal open={reportOpen} onClose={() => setReportOpen(false)} />
       </div>
     );
   }
@@ -559,6 +605,7 @@ export function App() {
               topicId={activeTopicId}
               user={user}
               backLabel={backLabel}
+              audioUploadHidden={audioUploadHidden}
               onBack={closeTopic}
             />
           )}
@@ -581,6 +628,13 @@ export function App() {
                 className="font-semibold text-clinic-amber hover:underline"
               >
                 Sorumluluk Reddi
+              </button>
+              <button
+                type="button"
+                onClick={() => setReportOpen(true)}
+                className="font-semibold text-rose-600 hover:underline dark:text-rose-400"
+              >
+                İçerik Bildir (Uyar-Kaldır)
               </button>
             </div>
           </footer>
@@ -626,6 +680,13 @@ export function App() {
         activeTermId={activeTermId}
         onSelectTerm={handleSelectTerm}
         onOpenAuth={() => setAuthOpen(true)}
+        onAccountDeleted={() => {
+          setStoredToken(null);
+          setUser(null);
+          returnScrollYRef.current = null;
+          setActiveTopicId(null);
+          checkRegistrationStatus().catch(() => undefined);
+        }}
       />
 
       <WelcomeModal
@@ -650,6 +711,8 @@ export function App() {
         onClose={() => setLegalTab(null)}
         initialTab={legalTab || 'kvkk'}
       />
+
+      <ContentReportModal open={reportOpen} onClose={() => setReportOpen(false)} />
 
       <GlobalSearchModal
         open={searchOpen}

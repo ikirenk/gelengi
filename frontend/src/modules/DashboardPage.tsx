@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Award,
   BarChart3,
+  BookmarkCheck,
   BookOpen,
   BrainCircuit,
   Calendar,
@@ -34,8 +35,10 @@ import {
   getAnonOralSm2Map,
   getAnonSm2Map,
   getAnonTopicProgress,
+  getLastStudiedTopic,
   getOfflinePack,
   saveOfflinePack,
+  type LastStudiedTopic,
   type OfflinePack,
 } from '../storage';
 import type { Deck, OralQuestion, Term, TopicListItem, User } from '../types';
@@ -183,6 +186,9 @@ export const DashboardPage: React.FC<Props> = ({
   const [mistakeCount, setMistakeCount] = useState(0);
   const [playlistsOpen, setPlaylistsOpen] = useState(false);
   const [backupOpen, setBackupOpen] = useState(false);
+  const [lastStudied, setLastStudied] = useState<LastStudiedTopic | null>(() =>
+    getLastStudiedTopic()
+  );
   const [favorites, setFavorites] = useState<{
     topics: Array<{ id: number; title: string; course_name?: string }>;
     flashcards: Array<{ id: number; front: string; back: string; topic_id: number | null; deck_name?: string }>;
@@ -347,6 +353,17 @@ export const DashboardPage: React.FC<Props> = ({
     window.addEventListener('gelengi:activity-changed', onChanged);
     return () => window.removeEventListener('gelengi:activity-changed', onChanged);
   }, [user?.id]);
+
+  useEffect(() => {
+    const refreshLastStudied = () => setLastStudied(getLastStudiedTopic());
+    refreshLastStudied();
+    window.addEventListener('gelengi:topic-updated', refreshLastStudied);
+    window.addEventListener('focus', refreshLastStudied);
+    return () => {
+      window.removeEventListener('gelengi:topic-updated', refreshLastStudied);
+      window.removeEventListener('focus', refreshLastStudied);
+    };
+  }, [activeTerm?.id, user?.id]);
 
   useEffect(() => {
     if (user) {
@@ -681,6 +698,24 @@ export const DashboardPage: React.FC<Props> = ({
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            {lastStudied && (
+              <button
+                type="button"
+                onClick={() => onOpenTopic(lastStudied.topicId)}
+                title={`${lastStudied.topicTitle} konusuna kaldığın yerden dön`}
+                className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-sm font-semibold text-clinic-teal transition hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+              >
+                <BookmarkCheck className="h-4 w-4 shrink-0" />
+                <span className="truncate max-w-[200px] sm:max-w-[260px]">
+                  Kaldığın Yer: {lastStudied.topicTitle}
+                </span>
+                {(lastStudied.rsvpPct || lastStudied.scrollPct) && (
+                  <span className="shrink-0 rounded-md bg-white/80 px-1.5 py-0.5 text-[11px] font-bold text-clinic-teal dark:bg-stone-900 dark:text-emerald-300">
+                    %{lastStudied.rsvpPct || lastStudied.scrollPct}
+                  </span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onNavigate('highyield')}

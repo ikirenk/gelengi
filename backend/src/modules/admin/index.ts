@@ -57,6 +57,11 @@ const toggleActiveSchema = z.object({
   is_active: z.boolean(),
 });
 
+const updateReportSchema = z.object({
+  status: z.enum(['open', 'resolved', 'dismissed']),
+  admin_note: z.string().trim().max(500).optional(),
+});
+
 const adminCreateUserSchema = z.object({
   username: z
     .string()
@@ -70,42 +75,81 @@ const adminCreateUserSchema = z.object({
 });
 
 const settingsSchema = z.object({
-  test_mode_invite_only: z.boolean(),
+  test_mode_invite_only: z.boolean().optional(),
+  audio_upload_hidden: z.boolean().optional(),
+  maintenance_admin_only: z.boolean().optional(),
+  registration_passcode: z.string().trim().max(128).optional(),
 });
+
+function readAppSettings(db: ModuleContext['db']) {
+  const rows = db
+    .prepare(
+      "SELECT key, value FROM app_settings WHERE key IN ('test_mode_invite_only', 'audio_upload_hidden', 'maintenance_admin_only', 'registration_passcode')"
+    )
+    .all() as Array<{ key: string; value: string }>;
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  return {
+    test_mode_invite_only: map.get('test_mode_invite_only') === '1',
+    audio_upload_hidden: map.get('audio_upload_hidden') === '1',
+    maintenance_admin_only: map.get('maintenance_admin_only') === '1',
+    registration_passcode: (map.get('registration_passcode') || '').trim(),
+  };
+}
 
 export function createAdminRouter({ db }: ModuleContext): Router {
   const router = Router();
   router.use(requireAuth, requireAdmin);
 
   router.get('/settings', (_req, res) => {
-    const row = db
-      .prepare("SELECT value FROM app_settings WHERE key = 'test_mode_invite_only'")
-      .get() as { value: string } | undefined;
-    res.json({ test_mode_invite_only: row?.value === '1' });
+    res.json(readAppSettings(db));
   });
 
   router.patch('/settings', (req, res) => {
     const parsed = settingsSchema.safeParse(req.body);
-    if (!parsed.success) {
+    if (
+      !parsed.success ||
+      (parsed.data.test_mode_invite_only === undefined &&
+        parsed.data.audio_upload_hidden === undefined &&
+        parsed.data.maintenance_admin_only === undefined &&
+        parsed.data.registration_passcode === undefined)
+    ) {
       return res.status(400).json({ error: 'Geçersiz ayar verisi.' });
     }
-    db.prepare(
-      `
-      INSERT INTO app_settings (key, value, updated_at)
-      VALUES ('test_mode_invite_only', ?, datetime('now'))
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
-    `
-    ).run(parsed.data.test_mode_invite_only ? '1' : '0');
 
+    const upsert = db.prepare(`
+      INSERT INTO app_settings (key, value, updated_at)
+      VALUES (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+    `);
+
+    if (parsed.data.test_mode_invite_only !== undefined) {
+      upsert.run('test_mode_invite_only', parsed.data.test_mode_invite_only ? '1' : '0');
+    }
+    if (parsed.data.audio_upload_hidden !== undefined) {
+      upsert.run('audio_upload_hidden', parsed.data.audio_upload_hidden ? '1' : '0');
+    }
+    if (parsed.data.maintenance_admin_only !== undefined) {
+      upsert.run('maintenance_admin_only', parsed.data.maintenance_admin_only ? '1' : '0');
+    }
+    if (parsed.data.registration_passcode !== undefined) {
+      upsert.run('registration_passcode', parsed.data.registration_passcode.trim());
+    }
+
+    const updated = readAppSettings(db);
     logAudit(db, {
       action: 'admin.settings_updated',
       actorId: req.user!.id,
       actorRole: 'admin',
       targetType: 'settings',
-      meta: { test_mode_invite_only: parsed.data.test_mode_invite_only },
+      meta: {
+        test_mode_invite_only: updated.test_mode_invite_only,
+        audio_upload_hidden: updated.audio_upload_hidden,
+        maintenance_admin_only: updated.maintenance_admin_only,
+        registration_passcode_set: Boolean(updated.registration_passcode),
+      },
     });
 
-    res.json({ test_mode_invite_only: parsed.data.test_mode_invite_only });
+    res.json(updated);
   });
 
   router.get('/overview', (_req, res) => {
@@ -119,8 +163,71 @@ export function createAdminRouter({ db }: ModuleContext): Router {
         db.prepare("SELECT COUNT(*) AS c FROM change_requests WHERE status = 'pending'").get() as { c: number }
       ).c,
       audio_recordings: (db.prepare('SELECT COUNT(*) AS c FROM audio_recordings').get() as { c: number }).c,
+      open_reports: (
+        db.prepare("SELECT COUNT(*) AS c FROM content_reports WHERE status = 'open'").get() as { c: number }
+      ).c,
     };
     res.json({ counts });
+  });
+
+  router.get('/reports', (_req, res) => {
+    const reports = db
+      .prepare(
+        `
+        SELECT
+          r.id,
+          r.category,
+          r.target_ref,
+          r.reason,
+          r.contact_note,
+          r.reporter_user_id,
+          u.username AS reporter_username,
+          r.status,
+          r.admin_note,
+          r.created_at,
+          r.resolved_at
+        FROM content_reports r
+        LEFT JOIN users u ON u.id = r.reporter_user_id
+        ORDER BY CASE WHEN r.status = 'open' THEN 0 ELSE 1 END ASC, r.id DESC
+        LIMIT 200
+      `
+      )
+      .all();
+    res.json({ reports });
+  });
+
+  router.patch('/reports/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const parsed = updateReportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz bildirim durumu.' });
+    }
+    const resolvedAt = parsed.data.status === 'open' ? '' : new Date().toISOString();
+    const info = db
+      .prepare(
+        `
+        UPDATE content_reports
+        SET status = ?, admin_note = COALESCE(?, admin_note), resolved_at = ?
+        WHERE id = ?
+      `
+      )
+      .run(parsed.data.status, parsed.data.admin_note ?? null, resolvedAt, id);
+
+    if (info.changes === 0) {
+      return res.status(404).json({ error: 'İçerik bildirimi bulunamadı.' });
+    }
+
+    logAudit(db, {
+      action: 'admin.report_updated',
+      actorId: req.user!.id,
+      actorRole: 'admin',
+      targetType: 'content_report',
+      targetId: id,
+      meta: { status: parsed.data.status },
+    });
+
+    const report = db.prepare('SELECT * FROM content_reports WHERE id = ?').get(id);
+    res.json({ report });
   });
 
   router.get('/users', (_req, res) => {
@@ -256,9 +363,11 @@ export function createAdminRouter({ db }: ModuleContext): Router {
     if (userId === req.user!.id && !parsed.data.is_active) {
       return res.status(400).json({ error: 'Kendi aktif oturumunuzu devre dışı bırakamazsınız.' });
     }
-    const info = db
-      .prepare('UPDATE users SET is_active = ? WHERE id = ?')
-      .run(parsed.data.is_active ? 1 : 0, userId);
+    const info = parsed.data.is_active
+      ? db.prepare('UPDATE users SET is_active = 1 WHERE id = ?').run(userId)
+      : db
+          .prepare('UPDATE users SET is_active = 0, token_version = token_version + 1 WHERE id = ?')
+          .run(userId);
     if (info.changes === 0) {
       return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });
     }
