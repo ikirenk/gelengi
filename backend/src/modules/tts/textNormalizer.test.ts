@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { WORKER_SCRIPT_PATH } from './service.js';
-import { normalizeMedicalMarkdownForTts, splitIntoTtsChunks } from './textNormalizer.js';
+import {
+  normalizeMedicalMarkdownForTts,
+  splitIntoTtsChunks,
+  splitMarkdownIntoBlocks,
+} from './textNormalizer.js';
 
 describe('Türkçe tıbbi TTS ön işleme katmanı', () => {
   it('tıbbi birimleri, kısaltmaları, mikroorganizmaları ve klinik sembolleri Türkçeye çevirir', () => {
@@ -67,5 +71,30 @@ describe('Türkçe tıbbi TTS ön işleme katmanı', () => {
 
   it('TTS worker betik yolunu repo kökünden doğru çözümler', () => {
     expect(fs.existsSync(WORKER_SCRIPT_PATH)).toBe(true);
+  });
+
+  it('markdown içeriğini başlık, liste, tablo ve paragraf bloklarına ayırır', () => {
+    const md = [
+      '# Akut Koroner Sendrom',
+      '',
+      'Göğüs ağrısı ile başvuran hastada hızlı EKG çekilir.',
+      '',
+      '- STEMI tanısında ST elevasyonu görülür.',
+      '  - İlk 10 dakika içinde EKG değerlendirilmelidir.',
+      '- NSTEMI tanısında troponin yükselir.',
+      '',
+      '| Test | Yorum |',
+      '| --- | --- |',
+      '| Troponin | Miyokard hasarı |',
+    ].join('\n');
+
+    const blocks = splitMarkdownIntoBlocks(md);
+    expect(blocks.length).toBe(5);
+    expect(blocks[0].markdown).toBe('# Akut Koroner Sendrom');
+    expect(blocks[1].markdown).toContain('Göğüs ağrısı');
+    expect(blocks[2].markdown).toContain('İlk 10 dakika');
+    expect(blocks[3].markdown).toContain('NSTEMI');
+    expect(blocks[4].markdown).toContain('| Troponin |');
+    expect(blocks.map((b) => b.index)).toEqual([0, 1, 2, 3, 4]);
   });
 });

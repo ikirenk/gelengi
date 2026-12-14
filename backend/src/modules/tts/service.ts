@@ -2,12 +2,18 @@ import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } fr
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import type Database from 'better-sqlite3';
 import type { AppConfig } from '../../config.js';
-import { NORMALIZER_VERSION } from './textNormalizer.js';
+import {
+  NORMALIZER_VERSION,
+  splitMarkdownIntoBlocks,
+  type TtsMarkdownBlock,
+} from './textNormalizer.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -16,6 +22,21 @@ const REPO_ROOT = path.resolve(CURRENT_DIR, '../../../..');
 export const WORKER_SCRIPT_PATH = path.join(REPO_ROOT, 'scripts', 'tts-worker.mjs');
 
 export type TtsAudioExt = 'ogg' | 'mp3' | 'm4a' | 'wav';
+export type TtsPriority = 'high' | 'background';
+export type TtsNoteSection = 'ozet' | 'super' | 'sozlu';
+
+export interface TtsBlockTiming {
+  index: number;
+  startSec: number;
+  endSec: number;
+  markdown: string;
+}
+
+export interface TtsCachedManifest {
+  version: 1;
+  durationSec: number;
+  blocks: TtsBlockTiming[];
+}
 
 export interface TtsStatusInfo {
   enabled: boolean;
@@ -28,8 +49,18 @@ export interface TtsStatusInfo {
   setupHint?: string;
 }
 
+export interface TtsBackgroundStatus {
+  enabled: boolean;
+  cpuThreshold: number;
+  lastCpuPercent: number | null;
+  activePriority: TtsPriority | null;
+  highQueueLength: number;
+  bgQueueLength: number;
+}
+
 export interface TtsJobSnapshot {
   cacheKey: string;
+  priority: TtsPriority;
   status: 'queued' | 'generating' | 'ready' | 'failed';
   doneChunks: number;
   totalChunks: number;
@@ -37,11 +68,66 @@ export interface TtsJobSnapshot {
   error?: string;
 }
 
+interface WorkerChunkItem {
+  blockIndex: number;
+  text: string;
+}
+
+interface WorkerTimingItem {
+  index: number;
+  startSec: number;
+  endSec: number;
+}
+
+interface WorkerDoneResult {
+  durationSec: number;
+  blockTimings: WorkerTimingItem[];
+}
+
 interface PendingJob extends TtsJobSnapshot {
-  chunks: string[];
+  blocks: TtsMarkdownBlock[];
+  chunks: WorkerChunkItem[];
   ext: TtsAudioExt;
   targetPath: string;
+  manifestPath: string;
   updatedAt: number;
+  cancelRequested?: boolean;
+}
+
+interface SchedulerTopicRow {
+  id: number;
+  summary: string;
+  super_summary: string;
+  oral_summary: string;
+  oral_super_summary: string;
+  high_yield_traps: string;
+  term_kind: 'donem' | 'staj';
+}
+
+export function extractTopicSectionMarkdown(
+  topic: Pick<
+    SchedulerTopicRow,
+    'summary' | 'super_summary' | 'oral_summary' | 'oral_super_summary' | 'high_yield_traps'
+  >,
+  section: TtsNoteSection
+): string {
+  if (section === 'ozet') {
+    return topic.summary || '';
+  }
+  if (section === 'super') {
+    return [
+      topic.super_summary || '',
+      topic.high_yield_traps ? `## Sınav Tuzakları\n${topic.high_yield_traps}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+  return [
+    topic.oral_summary || '',
+    topic.oral_super_summary ? `## Sözlü Hızlı Özet\n${topic.oral_super_summary}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 function collectCandidateDirs(baseDir: string): string[] {
@@ -135,7 +221,7 @@ function isSherpaPackageInstalled(): boolean {
   return false;
 }
 
-function writeMockWav(filePath: string, chunkCount: number): void {
+function writeMockWav(filePath: string, chunkCount: number): number {
   const sampleRate = 22050;
   const durationSec = Math.min(2.0, Math.max(0.35, chunkCount * 0.15));
   const numSamples = Math.round(sampleRate * durationSec);
@@ -156,7 +242,6 @@ function writeMockWav(filePath: string, chunkCount: number): void {
   buffer.write('data', 36);
   buffer.writeUInt32LE(dataByteLength, 40);
 
-  // Çok düşük genlikli yumuşak test sinyali
   for (let i = 0; i < numSamples; i++) {
     const sample = Math.round(Math.sin((2 * Math.PI * 220 * i) / sampleRate) * 400);
     buffer.writeInt16LE(sample, 44 + i * 2);
@@ -164,22 +249,75 @@ function writeMockWav(filePath: string, chunkCount: number): void {
 
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, buffer);
+  return Number(durationSec.toFixed(3));
+}
+
+function buildMockBlockTimings(
+  blocks: TtsMarkdownBlock[],
+  totalDurationSec: number
+): TtsBlockTiming[] {
+  const totalWeight = blocks.reduce((acc, b) => acc + Math.max(1, b.normalized.length), 0);
+  let cursor = 0;
+  return blocks.map((block, idx) => {
+    const weight = Math.max(1, block.normalized.length);
+    const slice = (weight / Math.max(1, totalWeight)) * totalDurationSec;
+    const startSec = Number(cursor.toFixed(3));
+    const endSec =
+      idx === blocks.length - 1
+        ? Number(totalDurationSec.toFixed(3))
+        : Number((cursor + slice).toFixed(3));
+    cursor += slice;
+    return {
+      index: block.index,
+      startSec,
+      endSec,
+      markdown: block.markdown,
+    };
+  });
+}
+
+function readCpuTotals(): { idle: number; total: number } {
+  let idle = 0;
+  let total = 0;
+  for (const cpu of os.cpus()) {
+    idle += cpu.times.idle;
+    total +=
+      cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.idle + cpu.times.irq;
+  }
+  return { idle, total };
+}
+
+export async function sampleCpuPercent(sampleMs = 400): Promise<number> {
+  const first = readCpuTotals();
+  await new Promise((r) => setTimeout(r, sampleMs));
+  const second = readCpuTotals();
+  const totalDelta = second.total - first.total;
+  const idleDelta = second.idle - first.idle;
+  if (totalDelta <= 0) return 0;
+  const usage = ((totalDelta - idleDelta) / totalDelta) * 100;
+  return Math.max(0, Math.min(100, Number(usage.toFixed(1))));
 }
 
 export class TtsService {
   private ffmpegEncoders: string | null | undefined = undefined;
-  private queue: PendingJob[] = [];
+  private highQueue: PendingJob[] = [];
+  private bgQueue: PendingJob[] = [];
   private activeJob: PendingJob | null = null;
   private jobsByKey = new Map<string, PendingJob>();
   private worker: ChildProcessWithoutNullStreams | null = null;
   private workerReadyPromise: Promise<void> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private bgInitialTimer: ReturnType<typeof setTimeout> | null = null;
+  private bgIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  private bgTickRunning = false;
+  private lastCpuPercent: number | null = null;
   private activeWorkerCallbacks = new Map<
     string,
     {
       onProgress: (done: number, total: number) => void;
-      resolve: () => void;
+      resolve: (result: WorkerDoneResult) => void;
       reject: (err: Error) => void;
+      onCancelled: () => void;
     }
   >();
 
@@ -257,7 +395,10 @@ export class TtsService {
       };
     }
 
-    if (this.config.ttsEngine === 'supertonic' || (this.config.ttsEngine === 'auto' && supertonicModel)) {
+    if (
+      this.config.ttsEngine === 'supertonic' ||
+      (this.config.ttsEngine === 'auto' && supertonicModel)
+    ) {
       if (supertonicModel) {
         return {
           enabled: true,
@@ -297,29 +438,57 @@ export class TtsService {
     };
   }
 
-  buildCacheKey(normalizedText: string, status = this.detectModelStatus()): string {
+  getBackgroundStatus(): TtsBackgroundStatus {
+    return {
+      enabled: this.config.ttsBgEnabled,
+      cpuThreshold: this.config.ttsBgCpuThreshold,
+      lastCpuPercent: this.lastCpuPercent,
+      activePriority: this.activeJob?.priority ?? null,
+      highQueueLength: this.highQueue.length,
+      bgQueueLength: this.bgQueue.length,
+    };
+  }
+
+  buildCacheKey(blocks: TtsMarkdownBlock[], status = this.detectModelStatus()): string {
+    const normalizedJoined = blocks.map((b) => b.normalized).join('\n');
     const raw = [
       status.engine,
       status.modelName || 'default',
       String(this.config.ttsSpeakerId),
       status.ext,
       NORMALIZER_VERSION,
-      normalizedText,
+      normalizedJoined,
     ].join('|');
     return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32);
+  }
+
+  getCachedManifest(cacheKey: string): TtsCachedManifest | null {
+    const manifestPath = path.join(this.config.ttsCacheDir, `${cacheKey}.json`);
+    if (!fs.existsSync(manifestPath)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TtsCachedManifest;
+      if (parsed && parsed.version === 1 && Array.isArray(parsed.blocks)) {
+        return parsed;
+      }
+    } catch {
+      // ignore invalid manifest
+    }
+    return null;
   }
 
   getCachedFile(
     cacheKey: string,
     ext: TtsAudioExt
-  ): { filename: string; fullPath: string; sizeBytes: number } | null {
+  ): { filename: string; fullPath: string; sizeBytes: number; manifest: TtsCachedManifest } | null {
     const filename = `${cacheKey}.${ext}`;
     const fullPath = path.join(this.config.ttsCacheDir, filename);
     if (!fs.existsSync(fullPath)) return null;
+    const manifest = this.getCachedManifest(cacheKey);
+    if (!manifest) return null;
     try {
       const stat = fs.statSync(fullPath);
       if (!stat.isFile() || stat.size < 44) return null;
-      return { filename, fullPath, sizeBytes: stat.size };
+      return { filename, fullPath, sizeBytes: stat.size, manifest };
     } catch {
       return null;
     }
@@ -328,8 +497,13 @@ export class TtsService {
   getJobSnapshot(cacheKey: string): TtsJobSnapshot | null {
     const job = this.jobsByKey.get(cacheKey);
     if (!job) return null;
+    return this.toSnapshot(job);
+  }
+
+  private toSnapshot(job: PendingJob): TtsJobSnapshot {
     return {
       cacheKey: job.cacheKey,
+      priority: job.priority,
       status: job.status,
       doneChunks: job.doneChunks,
       totalChunks: job.totalChunks,
@@ -338,11 +512,37 @@ export class TtsService {
     };
   }
 
-  enqueueSynthesis(cacheKey: string, chunks: string[], status = this.detectModelStatus()): TtsJobSnapshot {
+  private cancelActiveBackgroundJob(): void {
+    const active = this.activeJob;
+    if (!active || active.priority !== 'background' || active.cancelRequested) return;
+    active.cancelRequested = true;
+    if (this.worker && this.worker.stdin.writable) {
+      try {
+        this.worker.stdin.write(`${JSON.stringify({ type: 'cancel', id: active.cacheKey })}\n`);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  enqueueSynthesis(
+    cacheKey: string,
+    blocks: TtsMarkdownBlock[],
+    priority: TtsPriority = 'high',
+    status = this.detectModelStatus()
+  ): TtsJobSnapshot {
+    const chunks: WorkerChunkItem[] = [];
+    for (const block of blocks) {
+      for (const text of block.chunks) {
+        chunks.push({ blockIndex: block.index, text });
+      }
+    }
+
     const cached = this.getCachedFile(cacheKey, status.ext);
     if (cached) {
       return {
         cacheKey,
+        priority,
         status: 'ready',
         doneChunks: chunks.length,
         totalChunks: chunks.length,
@@ -352,41 +552,52 @@ export class TtsService {
 
     const existing = this.jobsByKey.get(cacheKey);
     if (existing && (existing.status === 'queued' || existing.status === 'generating')) {
-      return {
-        cacheKey: existing.cacheKey,
-        status: existing.status,
-        doneChunks: existing.doneChunks,
-        totalChunks: existing.totalChunks,
-        filename: existing.filename,
-      };
+      if (priority === 'high' && existing.priority === 'background') {
+        existing.priority = 'high';
+        existing.cancelRequested = false;
+        const bgIdx = this.bgQueue.indexOf(existing);
+        if (bgIdx !== -1) {
+          this.bgQueue.splice(bgIdx, 1);
+          this.highQueue.push(existing);
+          this.cancelActiveBackgroundJob();
+        }
+      }
+      return this.toSnapshot(existing);
+    }
+
+    if (priority === 'high') {
+      this.cancelActiveBackgroundJob();
     }
 
     const filename = `${cacheKey}.${status.ext}`;
     const targetPath = path.join(this.config.ttsCacheDir, filename);
+    const manifestPath = path.join(this.config.ttsCacheDir, `${cacheKey}.json`);
+
     const job: PendingJob = {
       cacheKey,
+      priority,
       status: 'queued',
       doneChunks: 0,
       totalChunks: chunks.length,
+      blocks,
       chunks,
       ext: status.ext,
       targetPath,
+      manifestPath,
       filename,
       updatedAt: Date.now(),
     };
 
     this.pruneOldJobRecords();
     this.jobsByKey.set(cacheKey, job);
-    this.queue.push(job);
+    if (priority === 'high') {
+      this.highQueue.push(job);
+    } else {
+      this.bgQueue.push(job);
+    }
     void this.pumpQueue();
 
-    return {
-      cacheKey: job.cacheKey,
-      status: job.status,
-      doneChunks: job.doneChunks,
-      totalChunks: job.totalChunks,
-      filename: job.filename,
-    };
+    return this.toSnapshot(job);
   }
 
   private pruneOldJobRecords(): void {
@@ -428,9 +639,97 @@ export class TtsService {
     }
   }
 
+  startBackgroundScheduler(db: Database.Database): void {
+    if (!this.config.ttsBgEnabled || this.bgInitialTimer || this.bgIntervalTimer) {
+      return;
+    }
+
+    const initialDelay = Math.min(10_000, this.config.ttsBgIntervalMs);
+    this.bgInitialTimer = setTimeout(() => {
+      this.bgInitialTimer = null;
+      void this.tickBackgroundScheduler(db);
+    }, initialDelay);
+    if (typeof this.bgInitialTimer.unref === 'function') {
+      this.bgInitialTimer.unref();
+    }
+
+    this.bgIntervalTimer = setInterval(() => {
+      void this.tickBackgroundScheduler(db);
+    }, this.config.ttsBgIntervalMs);
+    if (typeof this.bgIntervalTimer.unref === 'function') {
+      this.bgIntervalTimer.unref();
+    }
+  }
+
+  private async tickBackgroundScheduler(db: Database.Database): Promise<void> {
+    if (this.bgTickRunning || !this.config.ttsBgEnabled) return;
+    if (this.activeJob || this.highQueue.length > 0 || this.bgQueue.length > 0) return;
+
+    const modelStatus = this.detectModelStatus();
+    if (!modelStatus.enabled || !modelStatus.ready) return;
+
+    this.bgTickRunning = true;
+    try {
+      const cpu = await sampleCpuPercent(400);
+      this.lastCpuPercent = cpu;
+      if (cpu >= this.config.ttsBgCpuThreshold) {
+        return;
+      }
+      if (this.activeJob || this.highQueue.length > 0 || this.bgQueue.length > 0) {
+        return;
+      }
+
+      const topics = db
+        .prepare(
+          `
+          SELECT t.id, t.summary, t.super_summary, t.oral_summary, t.oral_super_summary, t.high_yield_traps, tm.kind AS term_kind
+          FROM topics t
+          JOIN courses c ON c.id = t.course_id
+          JOIN terms tm ON tm.id = c.term_id
+          ORDER BY t.updated_at DESC, t.id ASC
+        `
+        )
+        .all() as SchedulerTopicRow[];
+
+      for (const topic of topics) {
+        const sections: TtsNoteSection[] =
+          topic.term_kind === 'staj' ? ['ozet', 'super', 'sozlu'] : ['ozet', 'super'];
+        for (const section of sections) {
+          const md = extractTopicSectionMarkdown(topic, section);
+          const blocks = splitMarkdownIntoBlocks(md);
+          if (blocks.length === 0) continue;
+
+          const cacheKey = this.buildCacheKey(blocks, modelStatus);
+          if (this.getCachedFile(cacheKey, modelStatus.ext)) continue;
+
+          const existing = this.jobsByKey.get(cacheKey);
+          if (existing && (existing.status === 'queued' || existing.status === 'generating')) {
+            continue;
+          }
+
+          this.enqueueSynthesis(cacheKey, blocks, 'background', modelStatus);
+          return;
+        }
+      }
+    } catch {
+      // DB kapanmış veya erişilemiyorsa sessizce atla
+    } finally {
+      this.bgTickRunning = false;
+    }
+  }
+
   dispose(): void {
+    if (this.bgInitialTimer) {
+      clearTimeout(this.bgInitialTimer);
+      this.bgInitialTimer = null;
+    }
+    if (this.bgIntervalTimer) {
+      clearInterval(this.bgIntervalTimer);
+      this.bgIntervalTimer = null;
+    }
     this.stopWorker();
-    this.queue = [];
+    this.highQueue = [];
+    this.bgQueue = [];
     for (const [, cb] of this.activeWorkerCallbacks) {
       cb.reject(new Error('TTS servisi kapatıldı.'));
     }
@@ -472,6 +771,8 @@ export class TtsService {
           id?: string;
           done?: number;
           total?: number;
+          durationSec?: number;
+          blockTimings?: WorkerTimingItem[];
           error?: string;
         };
         try {
@@ -504,7 +805,13 @@ export class TtsService {
             cb.onProgress(msg.done ?? 0, msg.total ?? 0);
           } else if (msg.type === 'done') {
             this.activeWorkerCallbacks.delete(msg.id);
-            cb.resolve();
+            cb.resolve({
+              durationSec: Number(msg.durationSec || 0),
+              blockTimings: Array.isArray(msg.blockTimings) ? msg.blockTimings : [],
+            });
+          } else if (msg.type === 'cancelled') {
+            this.activeWorkerCallbacks.delete(msg.id);
+            cb.onCancelled();
           } else if (msg.type === 'error') {
             this.activeWorkerCallbacks.delete(msg.id);
             cb.reject(new Error(msg.error || 'TTS sentez hatası.'));
@@ -534,17 +841,22 @@ export class TtsService {
 
   private async runWorkerJob(
     jobId: string,
-    chunks: string[],
+    chunks: WorkerChunkItem[],
     outWavPath: string,
     onProgress: (done: number, total: number) => void
-  ): Promise<void> {
+  ): Promise<{ cancelled: boolean; result?: WorkerDoneResult }> {
     await this.ensureWorkerReady();
     if (!this.worker || !this.worker.stdin.writable) {
       throw new Error('TTS worker iletişim kanalı hazır değil.');
     }
 
-    await new Promise<void>((resolve, reject) => {
-      this.activeWorkerCallbacks.set(jobId, { onProgress, resolve, reject });
+    return await new Promise<{ cancelled: boolean; result?: WorkerDoneResult }>((resolve, reject) => {
+      this.activeWorkerCallbacks.set(jobId, {
+        onProgress,
+        resolve: (result) => resolve({ cancelled: false, result }),
+        reject,
+        onCancelled: () => resolve({ cancelled: true }),
+      });
       this.worker!.stdin.write(
         `${JSON.stringify({
           id: jobId,
@@ -576,9 +888,15 @@ export class TtsService {
     await execFileAsync('ffmpeg', args);
   }
 
+  private writeManifestAtomic(manifestPath: string, manifest: TtsCachedManifest): void {
+    const tmpManifest = `${manifestPath}.tmp-${Date.now()}`;
+    fs.writeFileSync(tmpManifest, JSON.stringify(manifest), 'utf8');
+    fs.renameSync(tmpManifest, manifestPath);
+  }
+
   private async pumpQueue(): Promise<void> {
     if (this.activeJob) return;
-    const next = this.queue.shift();
+    const next = this.highQueue.shift() ?? this.bgQueue.shift();
     if (!next) {
       if (this.config.ttsEngine !== 'mock') {
         this.scheduleIdleShutdown();
@@ -596,14 +914,56 @@ export class TtsService {
 
     try {
       const status = this.detectModelStatus();
+      let durationSec = 0;
+      let blockTimings: TtsBlockTiming[] = [];
+
       if (status.engine === 'mock') {
-        writeMockWav(tmpWav, next.chunks.length);
+        await new Promise((r) => setTimeout(r, 15));
+        if (next.cancelRequested && next.priority === 'background') {
+          this.jobsByKey.delete(next.cacheKey);
+          return;
+        }
+        durationSec = writeMockWav(tmpWav, next.chunks.length);
+        blockTimings = buildMockBlockTimings(next.blocks, durationSec);
         next.doneChunks = next.totalChunks;
       } else {
-        await this.runWorkerJob(next.cacheKey, next.chunks, tmpWav, (done, total) => {
-          next.doneChunks = done;
-          if (total > 0) next.totalChunks = total;
-          next.updatedAt = Date.now();
+        const workerOut = await this.runWorkerJob(
+          next.cacheKey,
+          next.chunks,
+          tmpWav,
+          (done, total) => {
+            next.doneChunks = done;
+            if (total > 0) next.totalChunks = total;
+            next.updatedAt = Date.now();
+          }
+        );
+        if (workerOut.cancelled) {
+          this.jobsByKey.delete(next.cacheKey);
+          return;
+        }
+
+        const timingMap = new Map(
+          (workerOut.result?.blockTimings || []).map((t) => [t.index, t])
+        );
+        durationSec = workerOut.result?.durationSec || 0;
+        let lastEnd = 0;
+        blockTimings = next.blocks.map((b) => {
+          const hit = timingMap.get(b.index);
+          if (hit) {
+            lastEnd = hit.endSec;
+            return {
+              index: b.index,
+              startSec: hit.startSec,
+              endSec: hit.endSec,
+              markdown: b.markdown,
+            };
+          }
+          return {
+            index: b.index,
+            startSec: lastEnd,
+            endSec: lastEnd,
+            markdown: b.markdown,
+          };
         });
       }
 
@@ -613,7 +973,14 @@ export class TtsService {
         await this.transcodeAudio(tmpWav, tmpOut, next.ext);
       }
 
+      const manifest: TtsCachedManifest = {
+        version: 1,
+        durationSec,
+        blocks: blockTimings,
+      };
+      this.writeManifestAtomic(next.manifestPath, manifest);
       fs.renameSync(tmpOut, next.targetPath);
+
       next.status = 'ready';
       next.doneChunks = next.totalChunks;
       next.updatedAt = Date.now();

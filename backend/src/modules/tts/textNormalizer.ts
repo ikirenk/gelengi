@@ -5,7 +5,7 @@ import {
   MEDICAL_UNITS_TR,
 } from './medicalAbbreviations.tr.js';
 
-export const NORMALIZER_VERSION = 'tr-med-v1';
+export const NORMALIZER_VERSION = 'tr-med-v2';
 
 const TR_LETTER_OR_DIGIT = 'A-Za-zÇĞİÖŞÜçğıöşü0-9';
 
@@ -266,4 +266,128 @@ export function splitIntoTtsChunks(text: string, maxChars = 320): string[] {
   }
 
   return chunks;
+}
+
+export interface TtsMarkdownBlock {
+  index: number;
+  markdown: string;
+  normalized: string;
+  chunks: string[];
+}
+
+export function splitMarkdownIntoBlocks(
+  markdown: string,
+  maxChunkChars = 320
+): TtsMarkdownBlock[] {
+  if (!markdown || !markdown.trim()) return [];
+
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  const rawBlocks: string[] = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // 1. Kod bloğu (``` ... ```)
+    if (trimmed.startsWith('```')) {
+      const buf = [line];
+      i += 1;
+      while (i < lines.length) {
+        buf.push(lines[i]);
+        if (lines[i].trim().startsWith('```')) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      rawBlocks.push(buf.join('\n'));
+      continue;
+    }
+
+    // 2. Markdown tablo bloğu (ardışık '|' içeren satırlar)
+    if (trimmed.startsWith('|') || (trimmed.includes('|') && /^\s*\|?(\s*:?-{2,}:?\s*\|)+/.test(lines[i + 1] || ''))) {
+      const buf = [line];
+      i += 1;
+      while (i < lines.length && lines[i].trim().includes('|')) {
+        buf.push(lines[i]);
+        i += 1;
+      }
+      rawBlocks.push(buf.join('\n'));
+      continue;
+    }
+
+    // 3. Başlık (# ...)
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      rawBlocks.push(line);
+      i += 1;
+      continue;
+    }
+
+    // 4. Yatay ayraç
+    if (/^\s*[-*_]{3,}\s*$/.test(trimmed)) {
+      i += 1;
+      continue;
+    }
+
+    // 5. Üst düzey liste maddesi (girintisiz veya 0-1 boşluklu); girintili alt maddeler buna bağlanır
+    if (/^\s{0,1}(?:[-*+•]|\d+[.)])\s+/.test(line)) {
+      const buf = [line];
+      i += 1;
+      while (i < lines.length) {
+        const nextLine = lines[i];
+        const nextTrimmed = nextLine.trim();
+        if (!nextTrimmed) break;
+        if (/^(?:\s{2,}|\t)/.test(nextLine)) {
+          buf.push(nextLine);
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      rawBlocks.push(buf.join('\n'));
+      continue;
+    }
+
+    // 6. Normal paragraf / alıntı bloğu
+    const buf = [line];
+    i += 1;
+    while (i < lines.length) {
+      const nextLine = lines[i];
+      const nextTrimmed = nextLine.trim();
+      if (
+        !nextTrimmed ||
+        nextTrimmed.startsWith('```') ||
+        /^#{1,6}\s+/.test(nextTrimmed) ||
+        /^\s*[-*_]{3,}\s*$/.test(nextTrimmed) ||
+        /^\s{0,1}(?:[-*+•]|\d+[.)])\s+/.test(nextLine) ||
+        nextTrimmed.startsWith('|')
+      ) {
+        break;
+      }
+      buf.push(nextLine);
+      i += 1;
+    }
+    rawBlocks.push(buf.join('\n'));
+  }
+
+  const blocks: TtsMarkdownBlock[] = [];
+  for (const rawMd of rawBlocks) {
+    const normalized = normalizeMedicalMarkdownForTts(rawMd);
+    const chunks = splitIntoTtsChunks(normalized, maxChunkChars);
+    if (!normalized || chunks.length === 0) continue;
+    blocks.push({
+      index: blocks.length,
+      markdown: rawMd,
+      normalized,
+      chunks,
+    });
+  }
+
+  return blocks;
 }

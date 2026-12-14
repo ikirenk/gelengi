@@ -28,7 +28,7 @@ import { ContentDisclaimerBox } from '../components/LegalNoticeModal';
 import { ClozeProvider, MarkdownBlock } from '../components/MarkdownBlock';
 import { PersonalScratchpad } from '../components/PersonalScratchpad';
 import { RsvpReaderModal } from '../components/RsvpReaderModal';
-import { TopicTtsPlayer } from '../components/TopicTtsPlayer';
+import { TopicTtsPlayer, type TtsSyncBlock } from '../components/TopicTtsPlayer';
 import {
   canUserModerateTerm,
   clearTopicScrollProgress,
@@ -83,6 +83,77 @@ const CATEGORY_LABELS: Record<ExtraNote['category'], string> = {
   kaynak: 'Kaynak',
   kodlama: 'Kodlama / Hafıza',
   ek_not: 'Ek Not',
+};
+
+const SyncedTtsBlocksView: React.FC<{
+  blocks: TtsSyncBlock[];
+  activeBlockIndex: number;
+  isPlaying: boolean;
+  onSelectBlock: (block: TtsSyncBlock) => void;
+}> = ({ blocks, activeBlockIndex, isPlaying, onSelectBlock }) => {
+  const blockRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const lastScrolledIndexRef = useRef<number>(-1);
+
+  useEffect(() => {
+    if (!isPlaying || activeBlockIndex < 0) {
+      if (!isPlaying) lastScrolledIndexRef.current = -1;
+      return;
+    }
+    if (lastScrolledIndexRef.current === activeBlockIndex) return;
+    lastScrolledIndexRef.current = activeBlockIndex;
+    const el = blockRefs.current.get(activeBlockIndex);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeBlockIndex, isPlaying]);
+
+  return (
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-50/70 px-3 py-1.5 text-[11px] text-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
+        <span>
+          Sadece Oku modunda sesle senkron blok görünümü açık — herhangi bir bloğa dokunarak sese o noktadan devam edebilirsin.
+        </span>
+      </div>
+      {blocks.map((block) => {
+        const isActive = block.index === activeBlockIndex;
+        return (
+          <div
+            key={block.index}
+            ref={(el) => {
+              if (el) blockRefs.current.set(block.index, el);
+              else blockRefs.current.delete(block.index);
+            }}
+            role="button"
+            tabIndex={0}
+            onClick={() => onSelectBlock(block)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onSelectBlock(block);
+              }
+            }}
+            title="Bu bölümden dinlemek için tıkla"
+            className={`group relative cursor-pointer rounded-xl border p-3 transition ${
+              isActive
+                ? 'border-clinic-teal bg-emerald-50/80 shadow-sm ring-1 ring-clinic-teal/30 dark:border-emerald-500 dark:bg-emerald-950/40'
+                : 'border-stone-200/80 bg-white/60 hover:border-clinic-teal/50 hover:bg-stone-50/80 dark:border-stone-800 dark:bg-stone-900/30 dark:hover:border-emerald-800'
+            }`}
+          >
+            <div className="mb-1 flex items-center justify-between text-[10px] font-semibold">
+              <span className={isActive ? 'text-clinic-teal dark:text-emerald-300' : 'text-stone-400'}>
+                {isActive ? (isPlaying ? '● Okunuyor' : '● Seçili blok') : `Blok ${block.index + 1}`}
+              </span>
+              <span className="font-mono text-stone-400 opacity-0 transition group-hover:opacity-100">
+                {Math.floor(block.startSec / 60)}:
+                {String(Math.floor(block.startSec % 60)).padStart(2, '0')} → Dinle
+              </span>
+            </div>
+            <MarkdownBlock content={block.markdown} />
+          </div>
+        );
+      })}
+    </div>
+  );
 };
 
 export const TopicDetailPage: React.FC<Props> = ({
@@ -153,6 +224,17 @@ export const TopicDetailPage: React.FC<Props> = ({
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [transcribingId, setTranscribingId] = useState<number | null>(null);
+
+  // TTS blok senkronizasyonu (Sadece Oku modunda)
+  const [isNoteReadMode, setIsNoteReadMode] = useState(false);
+  const [ttsSyncEnabled, setTtsSyncEnabled] = useState(true);
+  const [ttsBlocks, setTtsBlocks] = useState<TtsSyncBlock[]>([]);
+  const [ttsPlayback, setTtsPlayback] = useState<{
+    isPlaying: boolean;
+    currentTime: number;
+    activeBlockIndex: number;
+  }>({ isPlaying: false, currentTime: 0, activeBlockIndex: -1 });
+  const [ttsSeekRequest, setTtsSeekRequest] = useState<{ time: number; seq: number } | null>(null);
 
   const effectiveTopicId = topic?.id ?? topicId;
 
@@ -863,6 +945,12 @@ export const TopicDetailPage: React.FC<Props> = ({
                 section={tab}
                 topicTitle={topic.title}
                 hasContent={rsvpMarkdown.trim().length > 0}
+                readMode={isNoteReadMode}
+                syncEnabled={ttsSyncEnabled}
+                onToggleSync={() => setTtsSyncEnabled((v) => !v)}
+                onBlocksChange={setTtsBlocks}
+                onPlaybackChange={setTtsPlayback}
+                seekRequest={ttsSeekRequest}
               />
             )}
 
@@ -894,9 +982,19 @@ export const TopicDetailPage: React.FC<Props> = ({
                   topicTitle={topic.title}
                   user={user}
                   clozeActive={clozeMode}
+                  onReadModeChange={setIsNoteReadMode}
                   onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
                 >
-                  <MarkdownBlock content={topic.summary} />
+                  {isNoteReadMode && ttsSyncEnabled && ttsBlocks.length > 0 ? (
+                    <SyncedTtsBlocksView
+                      blocks={ttsBlocks}
+                      activeBlockIndex={ttsPlayback.activeBlockIndex}
+                      isPlaying={ttsPlayback.isPlaying}
+                      onSelectBlock={(b) => setTtsSeekRequest({ time: b.startSec, seq: Date.now() })}
+                    />
+                  ) : (
+                    <MarkdownBlock content={topic.summary} />
+                  )}
                 </PersonalScratchpad>
               )}
 
@@ -907,21 +1005,31 @@ export const TopicDetailPage: React.FC<Props> = ({
                   topicTitle={topic.title}
                   user={user}
                   clozeActive={clozeMode}
+                  onReadModeChange={setIsNoteReadMode}
                   onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
                 >
-                  <div className="space-y-4">
-                    <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
-                      <MarkdownBlock content={topic.super_summary} />
-                    </div>
-                    {topic.high_yield_traps && (
-                      <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30">
-                        <h3 className="mb-1 text-xs font-bold uppercase tracking-wide text-rose-800 dark:text-rose-300">
-                          Sınav Tuzakları
-                        </h3>
-                        <MarkdownBlock content={topic.high_yield_traps} />
+                  {isNoteReadMode && ttsSyncEnabled && ttsBlocks.length > 0 ? (
+                    <SyncedTtsBlocksView
+                      blocks={ttsBlocks}
+                      activeBlockIndex={ttsPlayback.activeBlockIndex}
+                      isPlaying={ttsPlayback.isPlaying}
+                      onSelectBlock={(b) => setTtsSeekRequest({ time: b.startSec, seq: Date.now() })}
+                    />
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                        <MarkdownBlock content={topic.super_summary} />
                       </div>
-                    )}
-                  </div>
+                      {topic.high_yield_traps && (
+                        <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30">
+                          <h3 className="mb-1 text-xs font-bold uppercase tracking-wide text-rose-800 dark:text-rose-300">
+                            Sınav Tuzakları
+                          </h3>
+                          <MarkdownBlock content={topic.high_yield_traps} />
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </PersonalScratchpad>
               )}
 
@@ -932,38 +1040,48 @@ export const TopicDetailPage: React.FC<Props> = ({
                   topicTitle={topic.title}
                   user={user}
                   clozeActive={clozeMode}
+                  onReadModeChange={setIsNoteReadMode}
                   onSharedChanged={() => loadSharedNotes().catch(() => undefined)}
                 >
-              <div className="space-y-4">
-                <div className="rounded-xl border border-stone-200 p-4 dark:border-stone-700">
-                  <div className="mb-2 flex items-center justify-between">
-                    <h3 className="text-sm font-bold text-clinic-teal">Sözlü Özeti</h3>
-                    <button
-                      type="button"
-                      onClick={() => openProposalModal('oral_summary')}
-                      className="text-xs font-semibold text-clinic-teal hover:underline"
-                    >
-                      Düzenleme Öner
-                    </button>
-                  </div>
-                  <MarkdownBlock content={topic.oral_summary || 'Henüz sözlü özeti eklenmemiş.'} />
-                </div>
-                <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
-                  <div className="mb-2 flex items-center justify-between">
-                    <h3 className="text-sm font-bold text-amber-800 dark:text-amber-300">Sözlü Süper Özeti</h3>
-                    <button
-                      type="button"
-                      onClick={() => openProposalModal('oral_super_summary')}
-                      className="text-xs font-semibold text-amber-800 hover:underline dark:text-amber-300"
-                    >
-                      Düzenleme Öner
-                    </button>
-                  </div>
-                  <MarkdownBlock content={topic.oral_super_summary || 'Henüz sözlü süper özeti eklenmemiş.'} />
-                </div>
-              </div>
-            </PersonalScratchpad>
-          )}
+                  {isNoteReadMode && ttsSyncEnabled && ttsBlocks.length > 0 ? (
+                    <SyncedTtsBlocksView
+                      blocks={ttsBlocks}
+                      activeBlockIndex={ttsPlayback.activeBlockIndex}
+                      isPlaying={ttsPlayback.isPlaying}
+                      onSelectBlock={(b) => setTtsSeekRequest({ time: b.startSec, seq: Date.now() })}
+                    />
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="rounded-xl border border-stone-200 p-4 dark:border-stone-700">
+                        <div className="mb-2 flex items-center justify-between">
+                          <h3 className="text-sm font-bold text-clinic-teal">Sözlü Özeti</h3>
+                          <button
+                            type="button"
+                            onClick={() => openProposalModal('oral_summary')}
+                            className="text-xs font-semibold text-clinic-teal hover:underline"
+                          >
+                            Düzenleme Öner
+                          </button>
+                        </div>
+                        <MarkdownBlock content={topic.oral_summary || 'Henüz sözlü özeti eklenmemiş.'} />
+                      </div>
+                      <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900 dark:bg-amber-950/30">
+                        <div className="mb-2 flex items-center justify-between">
+                          <h3 className="text-sm font-bold text-amber-800 dark:text-amber-300">Sözlü Süper Özeti</h3>
+                          <button
+                            type="button"
+                            onClick={() => openProposalModal('oral_super_summary')}
+                            className="text-xs font-semibold text-amber-800 hover:underline dark:text-amber-300"
+                          >
+                            Düzenleme Öner
+                          </button>
+                        </div>
+                        <MarkdownBlock content={topic.oral_super_summary || 'Henüz sözlü süper özeti eklenmemiş.'} />
+                      </div>
+                    </div>
+                  )}
+                </PersonalScratchpad>
+              )}
 
           {tab === 'ek' && (
             <div className="space-y-5">

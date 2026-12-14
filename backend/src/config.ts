@@ -27,6 +27,9 @@ export interface AppConfig {
   ttsNumThreads: number;
   ttsSpeakerId: number;
   ttsWorkerIdleMs: number;
+  ttsBgEnabled: boolean;
+  ttsBgCpuThreshold: number;
+  ttsBgIntervalMs: number;
 }
 
 function resolvePersistentSecret(dataDir: string): string {
@@ -89,5 +92,8 @@ export function loadConfig(): AppConfig {
     ttsNumThreads: Math.max(1, Number(process.env.TTS_NUM_THREADS || 2)),
     ttsSpeakerId: Math.max(0, Number(process.env.TTS_SPEAKER_ID || 0)),
     ttsWorkerIdleMs: Math.max(10_000, Number(process.env.TTS_WORKER_IDLE_MS || 300_000)),
+    ttsBgEnabled: process.env.TTS_BG_ENABLED !== 'false' && (process.env.NODE_ENV || 'development') !== 'test',
+    ttsBgCpuThreshold: Math.max(5, Math.min(95, Number(process.env.TTS_BG_CPU_THRESHOLD || 50))),
+    ttsBgIntervalMs: Math.max(5_000, Number(process.env.TTS_BG_INTERVAL_MS || 15_000)),
   };
 }

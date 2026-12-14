@@ -13,7 +13,7 @@ import { loadConfig } from '../config.js';
 import { openDatabase } from '../db/connection.js';
 import { extractSectionMarkdown } from '../modules/tts/index.js';
 import { TtsService } from '../modules/tts/service.js';
-import { normalizeMedicalMarkdownForTts, splitIntoTtsChunks } from '../modules/tts/textNormalizer.js';
+import { splitMarkdownIntoBlocks } from '../modules/tts/textNormalizer.js';
 
 type NoteSection = 'ozet' | 'super' | 'sozlu';
 
@@ -96,26 +96,26 @@ async function main() {
     for (const section of sections) {
       if (section === 'sozlu' && topic.term_kind !== 'staj') continue;
       const md = extractSectionMarkdown(topic, section);
-      const normalized = normalizeMedicalMarkdownForTts(md);
-      const chunks = splitIntoTtsChunks(normalized);
-      if (!normalized || chunks.length === 0) {
+      const blocks = splitMarkdownIntoBlocks(md);
+      const totalChunks = blocks.reduce((acc, b) => acc + b.chunks.length, 0);
+      if (blocks.length === 0 || totalChunks === 0) {
         skippedEmpty += 1;
         continue;
       }
 
-      const cacheKey = ttsService.buildCacheKey(normalized, status);
+      const cacheKey = ttsService.buildCacheKey(blocks, status);
       if (ttsService.getCachedFile(cacheKey, status.ext)) {
         skippedCache += 1;
         continue;
       }
 
       try {
-        const job = ttsService.enqueueSynthesis(cacheKey, chunks, status);
+        const job = ttsService.enqueueSynthesis(cacheKey, blocks, 'background', status);
         if (job.status !== 'ready') {
           await waitForJob(ttsService, cacheKey);
         }
         generated += 1;
-        console.log(`[OK] #${topic.id} (${section}) - ${topic.title} (${chunks.length} parça)`);
+        console.log(`[OK] #${topic.id} (${section}) - ${topic.title} (${totalChunks} parça)`);
       } catch (err) {
         failed += 1;
         console.error(

@@ -9,6 +9,8 @@ import { createApp } from './app.js';
 import type { AppConfig } from './config.js';
 import { parseExamPeriod } from './utils/examPeriod.js';
 import { signToken } from './utils/crypto.js';
+import { TtsService } from './modules/tts/service.js';
+import { splitMarkdownIntoBlocks } from './modules/tts/textNormalizer.js';
 
 let tmpDir: string;
 let app: ReturnType<typeof createApp>['app'];
@@ -36,6 +38,9 @@ beforeAll(() => {
     ttsNumThreads: 1,
     ttsSpeakerId: 0,
     ttsWorkerIdleMs: 60_000,
+    ttsBgEnabled: false,
+    ttsBgCpuThreshold: 50,
+    ttsBgIntervalMs: 15_000,
   };
   const instance = createApp(config);
   app = instance.app;
@@ -1396,17 +1401,92 @@ describe('Gelengi API entegrasyon testleri', () => {
     }
     expect(audioUrl).toBeTruthy();
 
-    // İkinci sentez çağrısı önbellekten anında 200 ready dönmeli
+    // İkinci sentez çağrısı önbellekten anında 200 ready dönmeli ve blok zaman damgalarını taşımalı
     const secondSynth = await request(app)
       .post(`/api/tts/topics/${topicRow.id}/sections/ozet/synthesize`)
       .send();
     expect(secondSynth.status).toBe(200);
     expect(secondSynth.body.status).toBe('ready');
     expect(secondSynth.body.audioUrl).toBe(audioUrl);
+    expect(Array.isArray(secondSynth.body.blocks)).toBe(true);
+    expect(secondSynth.body.blocks.length).toBeGreaterThan(0);
+    expect(secondSynth.body.blocks[0]).toMatchObject({
+      index: 0,
+      startSec: expect.any(Number),
+      endSec: expect.any(Number),
+      markdown: expect.any(String),
+    });
+
+    const metaReady = await request(app).get(`/api/tts/topics/${topicRow.id}/sections/ozet/meta`);
+    expect(metaReady.status).toBe(200);
+    expect(metaReady.body.status).toBe('ready');
+    expect(metaReady.body.blocks.length).toBe(secondSynth.body.blocks.length);
+
+    // Konu özeti düzenlenince cacheKey yenilenmeli ve yeni sentez gerekebilmeli
+    const oldCacheKey = metaReady.body.cacheKey as string;
+    const origRow = db.prepare('SELECT summary FROM topics WHERE id = ?').get(topicRow.id) as {
+      summary: string;
+    };
+    db.prepare("UPDATE topics SET summary = ?, updated_at = datetime('now') WHERE id = ?").run(
+      `${origRow.summary}\n\n- Güncellenmiş klinik ek not.`,
+      topicRow.id
+    );
+    const metaAfterEdit = await request(app).get(`/api/tts/topics/${topicRow.id}/sections/ozet/meta`);
+    expect(metaAfterEdit.status).toBe(200);
+    expect(metaAfterEdit.body.status).toBe('idle');
+    expect(metaAfterEdit.body.cacheKey).not.toBe(oldCacheKey);
 
     const audioRes = await request(app).get(audioUrl!);
     expect(audioRes.status).toBe(200);
     expect(audioRes.headers['content-type']).toMatch(/^audio\//);
+
+    // Öncelikli kuyruk: arka plan işi çalışırken yüksek öncelikli istek öne geçer
+    const prioDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelengi-tts-prio-'));
+    const prioService = new TtsService({
+      port: 0,
+      dataDir: prioDir,
+      dbPath: path.join(prioDir, 'db.sqlite'),
+      audioDir: path.join(prioDir, 'audio'),
+      sessionSecret: 'test-only-secret-value-1234',
+      logRetentionDays: 30,
+      seedDemoData: false,
+      transcriptionProvider: 'mock',
+      openAiApiKey: '',
+      localWhisperUrl: '',
+      corsOrigin: '*',
+      nodeEnv: 'test',
+      ttsCacheDir: path.join(prioDir, 'cache'),
+      ttsModelDir: path.join(prioDir, 'models'),
+      ttsEngine: 'mock',
+      ttsAudioFormat: 'wav',
+      ttsNumThreads: 1,
+      ttsSpeakerId: 0,
+      ttsWorkerIdleMs: 60_000,
+      ttsBgEnabled: false,
+      ttsBgCpuThreshold: 50,
+      ttsBgIntervalMs: 15_000,
+    });
+    const bgBlocks = splitMarkdownIntoBlocks('Arka plan metni.');
+    const highBlocks = splitMarkdownIntoBlocks('Kullanıcı öncelikli metin.');
+    const bgKey = prioService.buildCacheKey(bgBlocks);
+    const highKey = prioService.buildCacheKey(highBlocks);
+
+    prioService.enqueueSynthesis(bgKey, bgBlocks, 'background');
+    const highSnap = prioService.enqueueSynthesis(highKey, highBlocks, 'high');
+    expect(highSnap.priority).toBe('high');
+
+    // Yüksek öncelikli iş hızlıca tamamlanmalı (arka plan iptal edilip geri bırakıldıktan sonra)
+    let highReady = false;
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      if (prioService.getCachedFile(highKey, 'wav')) {
+        highReady = true;
+        break;
+      }
+    }
+    expect(highReady).toBe(true);
+    prioService.dispose();
+    fs.rmSync(prioDir, { recursive: true, force: true });
 
     // Path traversal / geçersiz dosya adı reddedilmeli
     const badCache = await request(app).get('/api/tts/cache/../../etc/passwd');

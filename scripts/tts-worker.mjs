@@ -229,25 +229,95 @@ function main() {
     sampleRate: tts.sampleRate || 22050,
   });
 
+  const cancelledIds = new Set();
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let job;
-    try {
-      job = JSON.parse(trimmed);
-    } catch {
-      return;
-    }
 
+  const processJob = (job) => {
     const { id, chunks, outWavPath, sid = 0, speed = 1.0 } = job;
-    try {
-      const pieceArrays = [];
-      let sampleRate = tts.sampleRate || 22050;
-      const total = Array.isArray(chunks) ? chunks.length : 0;
+    const rawChunks = Array.isArray(chunks) ? chunks : [];
+    const total = rawChunks.length;
+    const pieces = [];
+    let sampleRate = tts.sampleRate || 22050;
+    let index = 0;
 
-      for (let i = 0; i < total; i++) {
-        const chunkText = String(chunks[i] || '').trim();
+    const finalizeJob = () => {
+      try {
+        const pauseSamples = Math.round(sampleRate * 0.22);
+        const totalSamples =
+          pieces.reduce((acc, p) => acc + p.samples.length, 0) +
+          Math.max(0, pieces.length - 1) * pauseSamples;
+
+        const combined = new Float32Array(Math.max(1, totalSamples));
+        const blockRanges = new Map();
+        let cursor = 0;
+
+        for (let i = 0; i < pieces.length; i++) {
+          const piece = pieces[i];
+          const startSample = cursor;
+          combined.set(piece.samples, cursor);
+          cursor += piece.samples.length;
+          const endSample = cursor;
+
+          const prev = blockRanges.get(piece.blockIndex);
+          if (!prev) {
+            blockRanges.set(piece.blockIndex, { startSample, endSample });
+          } else {
+            prev.endSample = endSample;
+          }
+
+          if (i < pieces.length - 1) {
+            cursor += pauseSamples;
+          }
+        }
+
+        const blockTimings = Array.from(blockRanges.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([blockIdx, range]) => ({
+            index: blockIdx,
+            startSec: Number((range.startSample / sampleRate).toFixed(3)),
+            endSec: Number((range.endSample / sampleRate).toFixed(3)),
+          }));
+
+        writePcm16MonoWav(outWavPath, combined, sampleRate);
+        sendMsg({
+          type: 'done',
+          id,
+          sampleRate,
+          durationSec: Number((combined.length / sampleRate).toFixed(3)),
+          blockTimings,
+        });
+      } catch (err) {
+        sendMsg({
+          type: 'error',
+          id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+
+    const step = () => {
+      if (cancelledIds.has(id)) {
+        cancelledIds.delete(id);
+        sendMsg({ type: 'cancelled', id });
+        return;
+      }
+
+      if (index >= total) {
+        finalizeJob();
+        return;
+      }
+
+      try {
+        const entry = rawChunks[index];
+        const chunkText =
+          typeof entry === 'string'
+            ? entry.trim()
+            : String(entry?.text || '').trim();
+        const blockIndex =
+          typeof entry === 'object' && entry !== null && Number.isInteger(entry.blockIndex)
+            ? entry.blockIndex
+            : index;
+
         if (chunkText) {
           const audio = tts.generate({
             text: chunkText,
@@ -256,41 +326,41 @@ function main() {
           });
           if (audio?.sampleRate) sampleRate = audio.sampleRate;
           if (audio?.samples && audio.samples.length > 0) {
-            pieceArrays.push(audio.samples);
+            pieces.push({ blockIndex, samples: audio.samples });
           }
         }
-        sendMsg({ type: 'progress', id, done: i + 1, total });
+
+        index += 1;
+        sendMsg({ type: 'progress', id, done: index, total });
+        setImmediate(step);
+      } catch (err) {
+        sendMsg({
+          type: 'error',
+          id,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
+    };
 
-      const pauseSamples = Math.round(sampleRate * 0.22);
-      const totalSamples =
-        pieceArrays.reduce((acc, arr) => acc + arr.length, 0) +
-        Math.max(0, pieceArrays.length - 1) * pauseSamples;
+    setImmediate(step);
+  };
 
-      const combined = new Float32Array(Math.max(1, totalSamples));
-      let cursor = 0;
-      for (let i = 0; i < pieceArrays.length; i++) {
-        combined.set(pieceArrays[i], cursor);
-        cursor += pieceArrays[i].length;
-        if (i < pieceArrays.length - 1) {
-          cursor += pauseSamples;
-        }
-      }
-
-      writePcm16MonoWav(outWavPath, combined, sampleRate);
-      sendMsg({
-        type: 'done',
-        id,
-        sampleRate,
-        durationSec: Number((combined.length / sampleRate).toFixed(2)),
-      });
-    } catch (err) {
-      sendMsg({
-        type: 'error',
-        id,
-        error: err instanceof Error ? err.message : String(err),
-      });
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
     }
+
+    if (msg.type === 'cancel' && msg.id) {
+      cancelledIds.add(msg.id);
+      return;
+    }
+
+    processJob(msg);
   });
 }
 

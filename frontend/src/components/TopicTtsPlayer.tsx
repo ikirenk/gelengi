@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ListChecks,
   Loader2,
   Pause,
   Play,
@@ -11,17 +12,36 @@ import {
 import { apiFetch } from '../api';
 import type { NoteReadingTab } from '../storage';
 
+export interface TtsSyncBlock {
+  index: number;
+  startSec: number;
+  endSec: number;
+  markdown: string;
+}
+
 interface Props {
   topicId: number;
   section: NoteReadingTab;
   topicTitle: string;
   hasContent: boolean;
+  readMode?: boolean;
+  syncEnabled?: boolean;
+  onToggleSync?: () => void;
+  onBlocksChange?: (blocks: TtsSyncBlock[]) => void;
+  onPlaybackChange?: (state: {
+    isPlaying: boolean;
+    currentTime: number;
+    activeBlockIndex: number;
+  }) => void;
+  seekRequest?: { time: number; seq: number } | null;
 }
 
 interface TtsMetaResponse {
   empty?: boolean;
   status: 'empty' | 'unavailable' | 'idle' | 'generating' | 'ready' | 'failed';
   audioUrl?: string;
+  durationSec?: number;
+  blocks?: TtsSyncBlock[];
   engine?: string;
   format?: string;
   message?: string;
@@ -33,7 +53,7 @@ interface TtsMetaResponse {
   doneChunks?: number;
 }
 
-const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3] as const;
 const SPEED_STORAGE_KEY = 'gelengi_tts_playback_rate';
 
 function loadSavedSpeed(): number {
@@ -57,11 +77,36 @@ function formatTime(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function findActiveBlockIndex(blocks: TtsSyncBlock[], currentTime: number): number {
+  if (blocks.length === 0) return -1;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (currentTime >= b.startSec && currentTime <= b.endSec) {
+      return b.index;
+    }
+  }
+  let fallback = blocks[0].index;
+  for (let i = 0; i < blocks.length; i++) {
+    if (blocks[i].startSec <= currentTime + 0.05) {
+      fallback = blocks[i].index;
+    } else {
+      break;
+    }
+  }
+  return fallback;
+}
+
 export const TopicTtsPlayer: React.FC<Props> = ({
   topicId,
   section,
   topicTitle,
   hasContent,
+  readMode = false,
+  syncEnabled = true,
+  onToggleSync,
+  onBlocksChange,
+  onPlaybackChange,
+  seekRequest = null,
 }) => {
   const [meta, setMeta] = useState<TtsMetaResponse | null>(null);
   const [loadingMeta, setLoadingMeta] = useState(false);
@@ -75,6 +120,19 @@ export const TopicTtsPlayer: React.FC<Props> = ({
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const pendingSeekTimeRef = useRef<number | null>(null);
+  const lastSeekSeqRef = useRef<number | null>(null);
+  const onBlocksChangeRef = useRef(onBlocksChange);
+  const onPlaybackChangeRef = useRef(onPlaybackChange);
+  onBlocksChangeRef.current = onBlocksChange;
+  onPlaybackChangeRef.current = onPlaybackChange;
+
+  const blocks = useMemo(() => meta?.blocks ?? [], [meta?.blocks]);
+
+  const activeBlockIndex = useMemo(() => {
+    if (!isPlaying && currentTime === 0) return -1;
+    return findActiveBlockIndex(blocks, currentTime);
+  }, [blocks, currentTime, isPlaying]);
 
   const clearPoll = () => {
     if (pollTimerRef.current !== null) {
@@ -110,6 +168,9 @@ export const TopicTtsPlayer: React.FC<Props> = ({
     setCurrentTime(0);
     setDuration(0);
     setAutoPlayWhenReady(false);
+    pendingSeekTimeRef.current = null;
+    lastSeekSeqRef.current = null;
+    onBlocksChangeRef.current?.([]);
 
     if (audioRef.current) {
       audioRef.current.pause();
@@ -138,6 +199,20 @@ export const TopicTtsPlayer: React.FC<Props> = ({
       clearPoll();
     };
   }, [topicId, section, hasContent]);
+
+  // Blok listesi değiştiğinde üst bileşene bildir
+  useEffect(() => {
+    onBlocksChangeRef.current?.(blocks);
+  }, [blocks]);
+
+  // Oynatma durumu ve aktif blok değiştiğinde üst bileşene bildir
+  useEffect(() => {
+    onPlaybackChangeRef.current?.({
+      isPlaying,
+      currentTime,
+      activeBlockIndex,
+    });
+  }, [isPlaying, currentTime, activeBlockIndex]);
 
   // Generating durumunda 1.5 sn aralıkla ilerlemeyi takip et
   useEffect(() => {
@@ -177,6 +252,44 @@ export const TopicTtsPlayer: React.FC<Props> = ({
     }
   }, [meta?.status, meta?.audioUrl, autoPlayWhenReady, playbackRate]);
 
+  // Üst bileşenden gelen blok atlama (seekRequest) isteğini uygula
+  useEffect(() => {
+    if (!seekRequest || seekRequest.seq === lastSeekSeqRef.current) return;
+    lastSeekSeqRef.current = seekRequest.seq;
+
+    if (meta?.status !== 'ready' || !meta.audioUrl || !audioRef.current) {
+      return;
+    }
+
+    const audio = audioRef.current;
+    const targetTime = Math.max(0, seekRequest.time);
+    setErrorMsg('');
+
+    if (audio.getAttribute('src') !== meta.audioUrl) {
+      pendingSeekTimeRef.current = targetTime;
+      audio.src = meta.audioUrl;
+      applyPlaybackRate(audio, playbackRate);
+      audio.play().catch(() => {
+        setErrorMsg('Tarayıcı ses oynatmayı engelledi, tekrar deneyin.');
+      });
+      return;
+    }
+
+    if (audio.readyState >= 1) {
+      audio.currentTime = targetTime;
+      setCurrentTime(targetTime);
+    } else {
+      pendingSeekTimeRef.current = targetTime;
+    }
+
+    applyPlaybackRate(audio, playbackRate);
+    if (audio.paused) {
+      audio.play().catch(() => {
+        setErrorMsg('Tarayıcı ses oynatmayı engelledi, tekrar deneyin.');
+      });
+    }
+  }, [seekRequest, meta?.status, meta?.audioUrl, playbackRate]);
+
   // Hız değişimini aktif audio elementine anında uygula
   useEffect(() => {
     try {
@@ -194,7 +307,6 @@ export const TopicTtsPlayer: React.FC<Props> = ({
   const handleListenOrToggle = async () => {
     setErrorMsg('');
 
-    // Hazır ses varsa oynat / duraklat
     if (meta?.status === 'ready' && meta.audioUrl && audioRef.current) {
       const audio = audioRef.current;
       if (audio.getAttribute('src') !== meta.audioUrl) {
@@ -217,7 +329,6 @@ export const TopicTtsPlayer: React.FC<Props> = ({
       return;
     }
 
-    // Sentezi başlat
     setStarting(true);
     setAutoPlayWhenReady(true);
     try {
@@ -269,6 +380,12 @@ export const TopicTtsPlayer: React.FC<Props> = ({
           const el = e.currentTarget;
           applyPlaybackRate(el, playbackRate);
           setDuration(Number.isFinite(el.duration) ? el.duration : 0);
+          if (pendingSeekTimeRef.current !== null) {
+            const target = pendingSeekTimeRef.current;
+            pendingSeekTimeRef.current = null;
+            el.currentTime = target;
+            setCurrentTime(target);
+          }
         }}
         onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
         onPlay={() => setIsPlaying(true)}
@@ -335,6 +452,22 @@ export const TopicTtsPlayer: React.FC<Props> = ({
             </div>
           )}
 
+          {readMode && isReady && blocks.length > 0 && onToggleSync && (
+            <button
+              type="button"
+              onClick={onToggleSync}
+              title="Sadece Oku modunda sesle senkron blok vurgusunu ve tıklayarak atlamayı aç/kapat"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
+                syncEnabled
+                  ? 'border-clinic-teal bg-emerald-50 text-clinic-teal dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                  : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-300'
+              }`}
+            >
+              <ListChecks className="h-3.5 w-3.5" />
+              Blok Senkron
+            </button>
+          )}
+
           {!isReady && !isUnavailable && !isGenerating && meta?.estimatedSeconds ? (
             <span className="text-[11px] text-stone-500 dark:text-stone-400">
               ~{formatTime(meta.estimatedSeconds)} tahmini süre
@@ -352,7 +485,7 @@ export const TopicTtsPlayer: React.FC<Props> = ({
           )}
         </div>
 
-        {/* Hız ayarı (her zaman erişilebilir) */}
+        {/* Hız ayarı (0.75x – 3x) */}
         <div className="flex items-center gap-1">
           <span className="text-[11px] font-semibold text-stone-500 dark:text-stone-400">Hız:</span>
           <div className="flex flex-wrap items-center gap-0.5">
@@ -382,7 +515,7 @@ export const TopicTtsPlayer: React.FC<Props> = ({
           <input
             type="range"
             min={0}
-            max={duration > 0 ? duration : meta?.estimatedSeconds || 1}
+            max={duration > 0 ? duration : meta?.durationSec || meta?.estimatedSeconds || 1}
             step={0.5}
             value={currentTime}
             onChange={handleSeekInput}
@@ -390,7 +523,7 @@ export const TopicTtsPlayer: React.FC<Props> = ({
             className="h-1.5 w-full cursor-pointer accent-clinic-teal"
           />
           <span className="w-10 font-mono text-[11px] text-stone-500">
-            {formatTime(duration > 0 ? duration : meta?.estimatedSeconds || 0)}
+            {formatTime(duration > 0 ? duration : meta?.durationSec || meta?.estimatedSeconds || 0)}
           </span>
         </div>
       )}

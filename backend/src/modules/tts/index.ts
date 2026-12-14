@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import type { ModuleContext } from '../../types.js';
-import { normalizeMedicalMarkdownForTts, splitIntoTtsChunks } from './textNormalizer.js';
-import { TtsService, type TtsAudioExt } from './service.js';
-
-type NoteSection = 'ozet' | 'super' | 'sozlu';
+import { splitMarkdownIntoBlocks } from './textNormalizer.js';
+import {
+  extractTopicSectionMarkdown,
+  TtsService,
+  type TtsAudioExt,
+  type TtsNoteSection,
+} from './service.js';
 
 interface TopicRow {
   id: number;
@@ -18,7 +21,7 @@ interface TopicRow {
   term_kind: 'donem' | 'staj';
 }
 
-const VALID_SECTIONS = new Set<NoteSection>(['ozet', 'super', 'sozlu']);
+const VALID_SECTIONS = new Set<TtsNoteSection>(['ozet', 'super', 'sozlu']);
 const SAFE_CACHE_FILENAME_RE = /^[a-f0-9]{16,64}\.(ogg|mp3|m4a|wav)$/;
 
 const CONTENT_TYPES: Record<TtsAudioExt, string> = {
@@ -28,39 +31,30 @@ const CONTENT_TYPES: Record<TtsAudioExt, string> = {
   wav: 'audio/wav',
 };
 
-export function extractSectionMarkdown(topic: TopicRow, section: NoteSection): string {
-  if (section === 'ozet') {
-    return topic.summary || '';
-  }
-  if (section === 'super') {
-    return [
-      topic.super_summary || '',
-      topic.high_yield_traps ? `## Sınav Tuzakları\n${topic.high_yield_traps}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-  }
-  return [
-    topic.oral_summary || '',
-    topic.oral_super_summary ? `## Sözlü Hızlı Özet\n${topic.oral_super_summary}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+export function extractSectionMarkdown(
+  topic: Pick<
+    TopicRow,
+    'summary' | 'super_summary' | 'oral_summary' | 'oral_super_summary' | 'high_yield_traps'
+  >,
+  section: TtsNoteSection
+): string {
+  return extractTopicSectionMarkdown(topic, section);
 }
 
 export function createTtsRouter({ db, config }: ModuleContext): Router {
   const router = Router();
   const ttsService = new TtsService(config);
+  ttsService.startBackgroundScheduler(db);
 
   const loadTopicSection = (topicIdRaw: string, sectionRaw: string) => {
     const topicId = Number(topicIdRaw);
     if (!Number.isInteger(topicId) || topicId <= 0) {
       return { ok: false, errorStatus: 400, error: 'Geçersiz konu kimliği.' } as const;
     }
-    if (!VALID_SECTIONS.has(sectionRaw as NoteSection)) {
+    if (!VALID_SECTIONS.has(sectionRaw as TtsNoteSection)) {
       return { ok: false, errorStatus: 400, error: 'Geçersiz özet bölümü.' } as const;
     }
-    const section = sectionRaw as NoteSection;
+    const section = sectionRaw as TtsNoteSection;
 
     const topic = db
       .prepare(
@@ -78,16 +72,20 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
       return { ok: false, errorStatus: 404, error: 'Konu bulunamadı.' } as const;
     }
 
-    const rawMarkdown = extractSectionMarkdown(topic, section);
-    const normalized = normalizeMedicalMarkdownForTts(rawMarkdown);
-    const chunks = splitIntoTtsChunks(normalized);
+    const rawMarkdown = extractTopicSectionMarkdown(topic, section);
+    const blocks = splitMarkdownIntoBlocks(rawMarkdown);
+    const normalized = blocks.map((b) => b.normalized).join('\n');
+    const totalChunks = blocks.reduce((acc, b) => acc + b.chunks.length, 0);
 
-    return { ok: true, topic, section, normalized, chunks } as const;
+    return { ok: true, topic, section, blocks, normalized, totalChunks } as const;
   };
 
   router.get('/status', (_req, res) => {
     const status = ttsService.detectModelStatus();
-    res.json(status);
+    res.json({
+      ...status,
+      background: ttsService.getBackgroundStatus(),
+    });
   });
 
   router.get('/topics/:id/sections/:section/meta', (req, res) => {
@@ -96,8 +94,8 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
       return res.status(loaded.errorStatus).json({ error: loaded.error });
     }
 
-    const { normalized, chunks } = loaded;
-    if (!normalized || chunks.length === 0) {
+    const { blocks, normalized, totalChunks } = loaded;
+    if (!normalized || totalChunks === 0) {
       return res.json({
         empty: true,
         status: 'empty',
@@ -122,12 +120,12 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
         setupHint: modelStatus.setupHint,
         charCount,
         estimatedSeconds,
-        totalChunks: chunks.length,
+        totalChunks,
         doneChunks: 0,
       });
     }
 
-    const cacheKey = ttsService.buildCacheKey(normalized, modelStatus);
+    const cacheKey = ttsService.buildCacheKey(blocks, modelStatus);
     const cached = ttsService.getCachedFile(cacheKey, modelStatus.ext);
     if (cached) {
       return res.json({
@@ -136,12 +134,14 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
         cacheKey,
         audioUrl: `/api/tts/cache/${cached.filename}`,
         sizeBytes: cached.sizeBytes,
+        durationSec: cached.manifest.durationSec,
+        blocks: cached.manifest.blocks,
         engine: modelStatus.engine,
         format: modelStatus.format,
         charCount,
         estimatedSeconds,
-        totalChunks: chunks.length,
-        doneChunks: chunks.length,
+        totalChunks,
+        doneChunks: totalChunks,
       });
     }
 
@@ -183,7 +183,7 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
       format: modelStatus.format,
       charCount,
       estimatedSeconds,
-      totalChunks: chunks.length,
+      totalChunks,
       doneChunks: 0,
     });
   });
@@ -194,8 +194,8 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
       return res.status(loaded.errorStatus).json({ error: loaded.error });
     }
 
-    const { topic, section, normalized, chunks } = loaded;
-    if (!normalized || chunks.length === 0) {
+    const { topic, section, blocks, normalized, totalChunks } = loaded;
+    if (!normalized || totalChunks === 0) {
       return res.status(400).json({ error: 'Bu bölümde seslendirilecek metin bulunmuyor.' });
     }
 
@@ -207,17 +207,20 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
       });
     }
 
-    const cacheKey = ttsService.buildCacheKey(normalized, modelStatus);
-    const job = ttsService.enqueueSynthesis(cacheKey, chunks, modelStatus);
+    const cacheKey = ttsService.buildCacheKey(blocks, modelStatus);
+    const job = ttsService.enqueueSynthesis(cacheKey, blocks, 'high', modelStatus);
     const charCount = normalized.length;
     const estimatedSeconds = Math.max(2, Math.round(charCount / 14));
     const metaUrl = `/api/tts/topics/${topic.id}/sections/${section}/meta`;
 
     if (job.status === 'ready' && job.filename) {
+      const cached = ttsService.getCachedFile(cacheKey, modelStatus.ext);
       return res.status(200).json({
         status: 'ready',
         cacheKey,
         audioUrl: `/api/tts/cache/${job.filename}`,
+        durationSec: cached?.manifest.durationSec,
+        blocks: cached?.manifest.blocks,
         metaUrl,
         engine: modelStatus.engine,
         format: modelStatus.format,
@@ -250,7 +253,10 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
 
     const ext = match[1] as TtsAudioExt;
     const fullPath = path.resolve(config.ttsCacheDir, path.basename(filename));
-    if (!fullPath.startsWith(path.resolve(config.ttsCacheDir) + path.sep) || !fs.existsSync(fullPath)) {
+    if (
+      !fullPath.startsWith(path.resolve(config.ttsCacheDir) + path.sep) ||
+      !fs.existsSync(fullPath)
+    ) {
       return res.status(404).json({ error: 'Önbellekte ses dosyası bulunamadı.' });
     }
 

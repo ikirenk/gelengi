@@ -34,6 +34,7 @@ interface Props {
   onSharedChanged?: () => void;
   sharedNote?: SharedTopicNote | null;
   clozeActive?: boolean;
+  onReadModeChange?: (readMode: boolean) => void;
   children?: React.ReactNode;
 }
 
@@ -476,6 +477,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
   onSharedChanged,
   sharedNote = null,
   clozeActive = false,
+  onReadModeChange,
   children,
 }) => {
   const isViewer = Boolean(sharedNote);
@@ -492,6 +494,12 @@ export const PersonalScratchpad: React.FC<Props> = ({
   });
 
   const effectiveReadMode = isViewer ? false : readMode;
+  const onReadModeChangeRef = useRef(onReadModeChange);
+  onReadModeChangeRef.current = onReadModeChange;
+
+  useEffect(() => {
+    onReadModeChangeRef.current?.(effectiveReadMode);
+  }, [effectiveReadMode]);
 
   const [textNote, setTextNote] = useState('');
   const [strokes, setStrokes] = useState<Stroke[]>([]);
