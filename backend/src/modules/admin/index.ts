@@ -76,6 +76,7 @@ const adminCreateUserSchema = z.object({
 
 const settingsSchema = z.object({
   test_mode_invite_only: z.boolean().optional(),
+  anon_access_disabled: z.boolean().optional(),
   audio_upload_hidden: z.boolean().optional(),
   maintenance_admin_only: z.boolean().optional(),
   registration_passcode: z.string().trim().max(128).optional(),
@@ -84,12 +85,13 @@ const settingsSchema = z.object({
 function readAppSettings(db: ModuleContext['db']) {
   const rows = db
     .prepare(
-      "SELECT key, value FROM app_settings WHERE key IN ('test_mode_invite_only', 'audio_upload_hidden', 'maintenance_admin_only', 'registration_passcode')"
+      "SELECT key, value FROM app_settings WHERE key IN ('test_mode_invite_only', 'anon_access_disabled', 'audio_upload_hidden', 'maintenance_admin_only', 'registration_passcode')"
     )
     .all() as Array<{ key: string; value: string }>;
   const map = new Map(rows.map((r) => [r.key, r.value]));
   return {
     test_mode_invite_only: map.get('test_mode_invite_only') === '1',
+    anon_access_disabled: map.get('anon_access_disabled') === '1',
     audio_upload_hidden: map.get('audio_upload_hidden') === '1',
     maintenance_admin_only: map.get('maintenance_admin_only') === '1',
     registration_passcode: (map.get('registration_passcode') || '').trim(),
@@ -109,6 +111,7 @@ export function createAdminRouter({ db }: ModuleContext): Router {
     if (
       !parsed.success ||
       (parsed.data.test_mode_invite_only === undefined &&
+        parsed.data.anon_access_disabled === undefined &&
         parsed.data.audio_upload_hidden === undefined &&
         parsed.data.maintenance_admin_only === undefined &&
         parsed.data.registration_passcode === undefined)
@@ -124,6 +127,9 @@ export function createAdminRouter({ db }: ModuleContext): Router {
 
     if (parsed.data.test_mode_invite_only !== undefined) {
       upsert.run('test_mode_invite_only', parsed.data.test_mode_invite_only ? '1' : '0');
+    }
+    if (parsed.data.anon_access_disabled !== undefined) {
+      upsert.run('anon_access_disabled', parsed.data.anon_access_disabled ? '1' : '0');
     }
     if (parsed.data.audio_upload_hidden !== undefined) {
       upsert.run('audio_upload_hidden', parsed.data.audio_upload_hidden ? '1' : '0');
@@ -143,6 +149,7 @@ export function createAdminRouter({ db }: ModuleContext): Router {
       targetType: 'settings',
       meta: {
         test_mode_invite_only: updated.test_mode_invite_only,
+        anon_access_disabled: updated.anon_access_disabled,
         audio_upload_hidden: updated.audio_upload_hidden,
         maintenance_admin_only: updated.maintenance_admin_only,
         registration_passcode_set: Boolean(updated.registration_passcode),

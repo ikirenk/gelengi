@@ -743,6 +743,54 @@ describe('Gelengi API entegrasyon testleri', () => {
       .set('Authorization', `Bearer ${studentToken}`);
     expect(studentRestored.status).toBe(200);
 
+    // Anonim modu kapatma (giriş zorunlu ama kayıt hâlâ açık)
+    const anonOff = await request(app)
+      .patch('/api/admin/settings')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ anon_access_disabled: true });
+    expect(anonOff.status).toBe(200);
+    expect(anonOff.body.anon_access_disabled).toBe(true);
+
+    const anonStatus = await request(app).get('/api/auth/registration-status');
+    expect(anonStatus.status).toBe(200);
+    expect(anonStatus.body.anon_access_disabled).toBe(true);
+
+    // Kayıt formu için dönem listesi 200 döner, müfredat ve kartlar anonime 401 döner
+    const anonTermsAllowed = await request(app).get('/api/curriculum/terms');
+    expect(anonTermsAllowed.status).toBe(200);
+
+    const anonSylBlocked = await request(app).get('/api/curriculum/terms/4/syllabus');
+    expect(anonSylBlocked.status).toBe(401);
+
+    const anonDecksBlocked = await request(app).get('/api/flashcards/decks?term_id=4');
+    expect(anonDecksBlocked.status).toBe(401);
+
+    const studentSylOk = await request(app)
+      .get('/api/curriculum/terms/4/syllabus')
+      .set('Authorization', `Bearer ${studentToken}`);
+    expect(studentSylOk.status).toBe(200);
+
+    const regWhileAnonOff = await request(app).post('/api/auth/register').send({
+      username: 'anon_kapali_kayit',
+      password: 'parola-1234',
+      selected_term_id: 4,
+      kvkk_accepted: true,
+    });
+    expect(regWhileAnonOff.status).toBe(201);
+    await request(app)
+      .delete(`/api/admin/users/${regWhileAnonOff.body.user.id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+
+    const anonOn = await request(app)
+      .patch('/api/admin/settings')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ anon_access_disabled: false });
+    expect(anonOn.status).toBe(200);
+    expect(anonOn.body.anon_access_disabled).toBe(false);
+
+    const anonSylRestored = await request(app).get('/api/curriculum/terms/4/syllabus');
+    expect(anonSylRestored.status).toBe(200);
+
     const delYeniAdmin = await request(app)
       .delete(`/api/admin/users/${yeniAdminId}`)
       .set('Authorization', `Bearer ${adminToken}`);

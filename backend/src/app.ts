@@ -92,7 +92,9 @@ export function createApp(config: AppConfig, customDb?: Database.Database): AppI
       return next();
     }
     const settings = db
-      .prepare("SELECT key, value FROM app_settings WHERE key IN ('test_mode_invite_only', 'maintenance_admin_only')")
+      .prepare(
+        "SELECT key, value FROM app_settings WHERE key IN ('test_mode_invite_only', 'anon_access_disabled', 'maintenance_admin_only')"
+      )
       .all() as Array<{ key: string; value: string }>;
     const settingMap = new Map(settings.map((r) => [r.key, r.value]));
     if (settingMap.get('maintenance_admin_only') === '1' && !req.user?.isAdmin) {
@@ -105,6 +107,15 @@ export function createApp(config: AppConfig, customDb?: Database.Database): AppI
       return res.status(401).json({
         error: 'Test modu aktif: Uygulamayı kullanmak için hesabınızla giriş yapmalısınız.',
         test_mode: true,
+      });
+    }
+    if (settingMap.get('anon_access_disabled') === '1' && !req.user) {
+      if (req.method === 'GET' && req.path === '/curriculum/terms') {
+        return next();
+      }
+      return res.status(401).json({
+        error: 'Anonim erişim kapalıdır: Devam etmek için giriş yapın veya kayıt olun.',
+        anon_disabled: true,
       });
     }
     return next();

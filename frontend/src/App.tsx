@@ -62,10 +62,16 @@ export function App() {
   const [clinicalOpen, setClinicalOpen] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
   const [testMode, setTestMode] = useState(false);
+  const [anonDisabled, setAnonDisabled] = useState(false);
+  const [passcodeRequired, setPasscodeRequired] = useState(false);
   const [maintenanceAdminOnly, setMaintenanceAdminOnly] = useState(false);
   const [audioUploadHidden, setAudioUploadHidden] = useState(false);
+  const [gateMode, setGateMode] = useState<'login' | 'register'>('login');
   const [gateUser, setGateUser] = useState('');
   const [gatePass, setGatePass] = useState('');
+  const [gateTermId, setGateTermId] = useState<number | ''>('');
+  const [gatePasscode, setGatePasscode] = useState('');
+  const [gateKvkk, setGateKvkk] = useState(false);
   const [gateError, setGateError] = useState('');
   const [gateBusy, setGateBusy] = useState(false);
   const [deferredInstallPrompt, setDeferredInstallPrompt] =
@@ -104,18 +110,27 @@ export function App() {
   const loadTerms = async () => {
     const d = await apiFetch<{ terms: Term[] }>('/api/curriculum/terms');
     setTerms(d.terms);
+    if (d.terms.length > 0) {
+      setGateTermId((prev) =>
+        prev !== '' ? prev : d.terms.find((t) => t.code === 'D4-GC')?.id ?? d.terms[0].id
+      );
+    }
   };
 
   const checkRegistrationStatus = async (): Promise<{ inviteOnly: boolean; maintenanceAdminOnly: boolean }> => {
     try {
       const d = await apiFetch<{
         invite_only: boolean;
+        anon_access_disabled?: boolean;
+        registration_passcode_required?: boolean;
         audio_upload_hidden?: boolean;
         maintenance_admin_only?: boolean;
       }>('/api/auth/registration-status');
       const active = Boolean(d.invite_only);
       const maint = Boolean(d.maintenance_admin_only);
       setTestMode(active);
+      setAnonDisabled(Boolean(d.anon_access_disabled));
+      setPasscodeRequired(Boolean(d.registration_passcode_required));
       setMaintenanceAdminOnly(maint);
       setAudioUploadHidden(Boolean(d.audio_upload_hidden));
       return { inviteOnly: active, maintenanceAdminOnly: maint };
@@ -155,11 +170,17 @@ export function App() {
 
   useEffect(() => {
     if (!authChecked) return;
-    if (!user && !testMode && !maintenanceAdminOnly && localStorage.getItem(ONBOARDED_KEY) !== '1') {
+    if (
+      !user &&
+      !testMode &&
+      !anonDisabled &&
+      !maintenanceAdminOnly &&
+      localStorage.getItem(ONBOARDED_KEY) !== '1'
+    ) {
       setWelcomeFocus('auth');
       setWelcomeOpen(true);
     }
-  }, [authChecked, user, testMode, maintenanceAdminOnly]);
+  }, [authChecked, user, testMode, anonDisabled, maintenanceAdminOnly]);
 
   const activeTermId =
     (user?.selected_term_id && terms.some((t) => t.id === user.selected_term_id)
@@ -207,21 +228,37 @@ export function App() {
     checkRegistrationStatus().catch(() => undefined);
   };
 
-  const submitGateLogin = async (e: React.FormEvent) => {
+  const submitGateAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setGateError('');
+    const isReg = anonDisabled && !testMode && !maintenanceAdminOnly && gateMode === 'register';
+    if (isReg && !gateKvkk) {
+      setGateError('Kayıt olmak için KVKK aydınlatma ve açık rıza onayını işaretlemelisiniz.');
+      return;
+    }
     setGateBusy(true);
     try {
-      const data = await apiFetch<{ user: User; token: string }>('/api/auth/login', {
+      const endpoint = isReg ? '/api/auth/register' : '/api/auth/login';
+      const body = isReg
+        ? {
+            username: gateUser,
+            password: gatePass,
+            selected_term_id: gateTermId === '' ? null : Number(gateTermId),
+            ...(passcodeRequired ? { registration_passcode: gatePasscode.trim() } : {}),
+            kvkk_accepted: gateKvkk,
+          }
+        : { username: gateUser, password: gatePass };
+      const data = await apiFetch<{ user: User; token: string }>(endpoint, {
         method: 'POST',
-        body: JSON.stringify({ username: gateUser, password: gatePass }),
+        body: JSON.stringify(body),
       });
       setStoredToken(data.token);
       setUser(data.user);
       setGatePass('');
+      setGatePasscode('');
       loadTerms().catch(() => undefined);
     } catch (err) {
-      setGateError(err instanceof Error ? err.message : 'Giriş yapılamadı.');
+      setGateError(err instanceof Error ? err.message : 'İşlem başarısız.');
     } finally {
       setGateBusy(false);
     }
@@ -320,8 +357,10 @@ export function App() {
     ...(user?.isAdmin ? [{ id: 'admin' as NavTab, label: 'Admin', icon: ShieldAlert }] : []),
   ];
 
-  if (authChecked && ((maintenanceAdminOnly && !user?.isAdmin) || (testMode && !user))) {
+  if (authChecked && ((maintenanceAdminOnly && !user?.isAdmin) || ((testMode || anonDisabled) && !user))) {
     const isAdminGate = maintenanceAdminOnly;
+    const allowGateRegister = !isAdminGate && !testMode && anonDisabled;
+    const isRegMode = allowGateRegister && gateMode === 'register';
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-clinic-bg px-4 py-8 text-stone-900 dark:bg-clinic-darkBg dark:text-stone-100">
         <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 shadow-xl dark:border-stone-800 dark:bg-clinic-darkSurface">
@@ -329,15 +368,54 @@ export function App() {
             <img src="/logo.svg" alt="Gelengi" className="h-9 w-9" />
             <div>
               <h1 className="text-lg font-bold tracking-tight text-clinic-teal dark:text-emerald-400">
-                {isAdminGate ? 'Gelengi — Yalnızca Yönetici Erişimi' : 'Gelengi — Test Modu'}
+                {isAdminGate
+                  ? 'Gelengi — Yalnızca Yönetici Erişimi'
+                  : testMode
+                    ? 'Gelengi — Test Modu'
+                    : 'Gelengi — Üye Girişi'}
               </h1>
               <p className="text-xs text-stone-500 dark:text-stone-400">
                 {isAdminGate
                   ? 'Site şu anda yalnızca yönetici hesaplarına açıktır.'
-                  : 'Anonim erişim kapalıdır; yalnızca kayıtlı hesaplar giriş yapabilir.'}
+                  : testMode
+                    ? 'Anonim erişim kapalıdır; yalnızca kayıtlı hesaplar giriş yapabilir.'
+                    : 'Anonim erişim kapalıdır; devam etmek için giriş yapın veya kayıt olun.'}
               </p>
             </div>
           </div>
+
+          {allowGateRegister && (
+            <div className="mb-4 flex rounded-xl bg-stone-100 p-1 dark:bg-stone-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setGateMode('login');
+                  setGateError('');
+                }}
+                className={`flex-1 rounded-lg py-1.5 text-xs font-bold transition ${
+                  gateMode === 'login'
+                    ? 'bg-white text-stone-900 shadow-xs dark:bg-stone-900 dark:text-stone-100'
+                    : 'text-stone-600 dark:text-stone-400'
+                }`}
+              >
+                Giriş Yap
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGateMode('register');
+                  setGateError('');
+                }}
+                className={`flex-1 rounded-lg py-1.5 text-xs font-bold transition ${
+                  gateMode === 'register'
+                    ? 'bg-white text-stone-900 shadow-xs dark:bg-stone-900 dark:text-stone-100'
+                    : 'text-stone-600 dark:text-stone-400'
+                }`}
+              >
+                Kayıt Ol
+              </button>
+            </div>
+          )}
 
           {isAdminGate && user && !user.isAdmin ? (
             <div className="space-y-3">
@@ -353,7 +431,7 @@ export function App() {
               </button>
             </div>
           ) : (
-            <form onSubmit={submitGateLogin} className="space-y-3">
+            <form onSubmit={submitGateAuth} className="space-y-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-stone-700 dark:text-stone-300">
                 Kullanıcı Adı
@@ -385,6 +463,68 @@ export function App() {
               />
             </div>
 
+            {isRegMode && (
+              <>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-stone-700 dark:text-stone-300">
+                    Dönem / Staj Seçimi
+                  </label>
+                  <select
+                    required
+                    value={gateTermId}
+                    onChange={(e) => setGateTermId(e.target.value ? Number(e.target.value) : '')}
+                    className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-900"
+                  >
+                    {terms.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {passcodeRequired && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-stone-700 dark:text-stone-300">
+                      Sınıf / Davet Kodu
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={128}
+                      value={gatePasscode}
+                      onChange={(e) => setGatePasscode(e.target.value)}
+                      placeholder="Sınıfta paylaşılan kodu girin"
+                      className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm focus:border-clinic-teal focus:outline-none dark:border-stone-700 dark:bg-stone-900"
+                    />
+                  </div>
+                )}
+
+                <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-stone-200 bg-stone-50 p-2.5 text-[11px] leading-relaxed text-stone-700 dark:border-stone-700 dark:bg-stone-900/60 dark:text-stone-300">
+                  <input
+                    type="checkbox"
+                    required
+                    checked={gateKvkk}
+                    onChange={(e) => setGateKvkk(e.target.checked)}
+                    className="mt-0.5 shrink-0 accent-clinic-teal"
+                  />
+                  <span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setLegalTab('kvkk');
+                      }}
+                      className="font-semibold text-clinic-teal underline"
+                    >
+                      KVKK Aydınlatma ve Açık Rıza Metni
+                    </button>
+                    &apos;ni okudum; takma ad ve çalışma verilerimin yurt dışı sunucuda işlenmesine onay veriyorum.
+                  </span>
+                </label>
+              </>
+            )}
+
             {gateError && (
               <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">
                 {gateError}
@@ -396,7 +536,7 @@ export function App() {
               disabled={gateBusy}
               className="w-full rounded-xl bg-clinic-teal px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
             >
-              {gateBusy ? 'Giriş Yapılıyor...' : 'Giriş Yap'}
+              {gateBusy ? 'İşleniyor...' : isRegMode ? 'Kayıt Ol' : 'Giriş Yap'}
             </button>
             </form>
           )}

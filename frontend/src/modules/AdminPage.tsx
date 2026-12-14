@@ -77,6 +77,7 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
   const [deckDesc, setDeckDesc] = useState('');
 
   const [inviteOnly, setInviteOnly] = useState(false);
+  const [anonDisabled, setAnonDisabled] = useState(false);
   const [audioHidden, setAudioHidden] = useState(false);
   const [maintenanceAdminOnly, setMaintenanceAdminOnly] = useState(false);
   const [savedPasscode, setSavedPasscode] = useState('');
@@ -94,6 +95,7 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
       apiFetch<{ decks: Deck[] }>('/api/flashcards/decks'),
       apiFetch<{
         test_mode_invite_only: boolean;
+        anon_access_disabled?: boolean;
         audio_upload_hidden?: boolean;
         maintenance_admin_only?: boolean;
         registration_passcode?: string;
@@ -106,6 +108,7 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
     setDecks(dRes.decks);
     setReports(rRes.reports || []);
     setInviteOnly(Boolean(sRes.test_mode_invite_only));
+    setAnonDisabled(Boolean(sRes.anon_access_disabled));
     setAudioHidden(Boolean(sRes.audio_upload_hidden));
     setMaintenanceAdminOnly(Boolean(sRes.maintenance_admin_only));
     setSavedPasscode(sRes.registration_passcode || '');
@@ -248,6 +251,26 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
       setInviteOnly(next);
       window.dispatchEvent(new Event('gelengi:settings-updated'));
       setMsg(next ? 'Test modu açıldı: dışarıdan yeni kayıt kapatıldı.' : 'Test modu kapatıldı: herkese açık kayıt açıldı.');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Ayar güncellenemedi.');
+    }
+  };
+
+  const toggleAnonDisabled = async () => {
+    setMsg('');
+    try {
+      const next = !anonDisabled;
+      await apiFetch('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ anon_access_disabled: next }),
+      });
+      setAnonDisabled(next);
+      window.dispatchEvent(new Event('gelengi:settings-updated'));
+      setMsg(
+        next
+          ? 'Anonim mod kapatıldı: ziyaretçiler giriş yapmadan veya kayıt olmadan içerik göremez.'
+          : 'Anonim mod açıldı: ziyaretçiler giriş yapmadan da uygulamayı kullanabilir.'
+      );
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Ayar güncellenemedi.');
     }
@@ -430,6 +453,26 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
                 <div className="text-xs text-stone-500">{label}</div>
               </div>
             ))}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div>
+              <div className="font-bold text-stone-900 dark:text-stone-100">
+                Anonim Modu Kapat (Giriş Zorunlu)
+              </div>
+              <div className="text-stone-500">
+                Açıldığında anonim gezinme kapanır; kullanıcılar giriş yaparak veya (varsa davet koduyla) kayıt olarak erişebilir.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={toggleAnonDisabled}
+              className={`rounded-xl px-4 py-2 font-bold text-white ${
+                anonDisabled ? 'bg-clinic-amber hover:bg-amber-700' : 'bg-stone-600 hover:bg-stone-700'
+              }`}
+            >
+              {anonDisabled ? 'Anonim Mod Kapalı (Aç)' : 'Anonim Mod Açık (Kapat)'}
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
@@ -775,6 +818,26 @@ export const AdminPage: React.FC<Props> = ({ user, onTermsChanged }) => {
               }`}
             >
               {inviteOnly ? 'Test Modu Açık (Kapat)' : 'Test Modu Kapalı (Aç)'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-xs dark:border-stone-800 dark:bg-clinic-darkSurface">
+            <div>
+              <div className="font-bold text-stone-900 dark:text-stone-100">
+                Anonim Modu Kapat (Giriş Zorunlu)
+              </div>
+              <div className="text-stone-500">
+                Açıldığında anonim gezinme kapanır; kullanıcılar giriş yaparak veya (varsa davet koduyla) kayıt olarak erişebilir.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={toggleAnonDisabled}
+              className={`rounded-xl px-4 py-2 font-bold text-white ${
+                anonDisabled ? 'bg-clinic-amber hover:bg-amber-700' : 'bg-stone-600 hover:bg-stone-700'
+              }`}
+            >
+              {anonDisabled ? 'Anonim Mod Kapalı (Aç)' : 'Anonim Mod Açık (Kapat)'}
             </button>
           </div>
 

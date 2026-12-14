@@ -95,6 +95,7 @@ export function createAuthRouter({ db, config }: ModuleContext): Router {
     const passcode = getSettingValue('registration_passcode');
     res.json({
       invite_only: getSettingFlag('test_mode_invite_only'),
+      anon_access_disabled: getSettingFlag('anon_access_disabled'),
       audio_upload_hidden: getSettingFlag('audio_upload_hidden'),
       maintenance_admin_only: getSettingFlag('maintenance_admin_only'),
       registration_passcode_required: Boolean(passcode),
