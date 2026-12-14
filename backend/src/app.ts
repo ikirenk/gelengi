@@ -127,13 +127,43 @@ export function createApp(config: AppConfig, customDb?: Database.Database): AppI
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      res.sendFile(path.join(frontendDist, 'index.html'));
+      res.sendFile(path.join(frontendDist, 'index.html'), (err) => {
+        if (!err || res.headersSent) return;
+        res
+          .status(503)
+          .type('text/plain; charset=utf-8')
+          .send('Uygulama güncelleniyor, lütfen birkaç saniye sonra sayfayı yenileyin.');
+      });
     });
   }
 
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    const message = err instanceof Error ? err.message : 'Beklenmeyen sunucu hatası.';
-    res.status(400).json({ error: message });
+    if (res.headersSent) return;
+    if (config.nodeEnv !== 'test') {
+      console.error(err);
+    }
+
+    const errObj = (typeof err === 'object' && err !== null ? err : {}) as {
+      name?: string;
+      code?: string;
+      status?: number;
+      statusCode?: number;
+      message?: string;
+    };
+
+    if (err instanceof SyntaxError && (errObj.status === 400 || errObj.statusCode === 400)) {
+      return res.status(400).json({ error: 'Geçersiz JSON isteği.' });
+    }
+
+    if (
+      errObj.name === 'MulterError' ||
+      errObj.code === 'LIMIT_FILE_SIZE' ||
+      (typeof errObj.message === 'string' && errObj.message.startsWith('Yalnızca ses dosyaları'))
+    ) {
+      return res.status(400).json({ error: 'Yüklenen dosya boyutu veya türü geçersiz.' });
+    }
+
+    return res.status(500).json({ error: 'Beklenmeyen sunucu hatası.' });
   });
 
   return { app, db };

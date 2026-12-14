@@ -1299,5 +1299,13 @@ describe('Gelengi API entegrasyon testleri', () => {
       .send({ status: 'resolved', admin_note: 'İçerik kaldırıldı.' });
     expect(resolveReport.status).toBe(200);
     expect(resolveReport.body.report.status).toBe('resolved');
+
+    // Bozuk JSON gövdesi dosya yolu/stack trace sızdırmadan 400 döner
+    const badJsonRes = await request(app)
+      .post('/api/auth/login')
+      .set('Content-Type', 'application/json')
+      .send('{bad-json');
+    expect(badJsonRes.status).toBe(400);
+    expect(badJsonRes.body.error).toBe('Geçersiz JSON isteği.');
   });
 });
