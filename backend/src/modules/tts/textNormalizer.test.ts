@@ -97,4 +97,18 @@ describe('Türkçe tıbbi TTS ön işleme katmanı', () => {
     expect(blocks[4].markdown).toContain('| Troponin |');
     expect(blocks.map((b) => b.index)).toEqual([0, 1, 2, 3, 4]);
   });
+
+  it('iyonları, kimyasal formülleri ve yalnızca sayı sonrası L birimini doğru çevirir', () => {
+    const text =
+      'Na+, K+, Ca2+, Mg2+, Cl-, HCO3-, H+, CO2 ve O2 dengesi NaCl ile 2 L/dk veya 1.5 L (2-3 L) verilir; L-dopa, L4-L5, Tip L, Meme Ca ve K vitamini bozulmaz.';
+    const out = normalizeMedicalMarkdownForTts(text);
+
+    expect(out).toContain('sodyum, potasyum, kalsiyum, magnezyum, klor, bikarbonat, hidrojen iyonu, karbondioksit ve oksijen');
+    expect(out).toContain('sodyum klorür ile 2 litre bölü dakika veya 1 virgül 5 litre (2 ile 3 arası litre)');
+    expect(out).toContain('L-dopa');
+    expect(out).toContain('L4-L5');
+    expect(out).toContain('Tip L');
+    expect(out).toContain('Meme Ca');
+    expect(out).toContain('K vitamini');
+  });
 });

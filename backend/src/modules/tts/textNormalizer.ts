@@ -1,11 +1,12 @@
 import {
   GENERAL_TURKISH_ABBR_TR,
   MEDICAL_ABBREVIATIONS_CASE_SENSITIVE_TR,
+  MEDICAL_IONS_AND_FORMULAS_TR,
   MEDICAL_MICROBES_TR,
   MEDICAL_UNITS_TR,
 } from './medicalAbbreviations.tr.js';
 
-export const NORMALIZER_VERSION = 'tr-med-v2';
+export const NORMALIZER_VERSION = 'tr-med-v3';
 
 const TR_LETTER_OR_DIGIT = 'A-Za-zÇĞİÖŞÜçğıöşü0-9';
 
@@ -129,13 +130,22 @@ export function normalizeMedicalMarkdownForTts(markdown: string): string {
 
   let text = stripMarkdownStructure(markdown);
 
-  // 1. Klinik birimler ve mikroorganizmalar (noktalı/kesirli yapılar bozulmadan önce)
+  // 1. Klinik birimler, mikroorganizmalar ve iyon/kimyasal formüller (sayısal/sembol dönüşümlerinden önce)
   for (const [pattern, expansion] of UNIT_PATTERNS) {
     text = text.replace(pattern, expansion);
   }
   for (const [pattern, expansion] of MICROBE_PATTERNS) {
     text = text.replace(pattern, expansion);
   }
+  for (const [pattern, expansion] of MEDICAL_IONS_AND_FORMULAS_TR) {
+    text = text.replace(pattern, expansion);
+  }
+
+  // Bağlamsal litre birimi (yalnızca önünde sayı/aralık olan 'L'; cümle içi L-dopa, L4-L5, Tip L bozulmaz)
+  text = text.replace(
+    /(?<![A-Za-zÇĞİÖŞÜçğıöşü])(\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?)\s*L(?![A-Za-zÇĞİÖŞÜçğıöşü0-9/])/g,
+    '$1 litre'
+  );
 
   // 2. Klinik semboller ve operatörler
   text = text

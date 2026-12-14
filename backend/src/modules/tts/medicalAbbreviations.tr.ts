@@ -29,6 +29,9 @@ export const MEDICAL_UNITS_TR: ReadonlyArray<[string, string]> = [
   ['ml/dk', 'mililitre bölü dakika'],
   ['mL/sa', 'mililitre bölü saat'],
   ['ml/sa', 'mililitre bölü saat'],
+  ['L/dk', 'litre bölü dakika'],
+  ['L/gün', 'litre bölü gün'],
+  ['L/sa', 'litre bölü saat'],
   ['ng/mL', 'nanogram bölü mililitre'],
   ['pg/mL', 'pikogram bölü mililitre'],
   ['µg/L', 'mikrogram bölü litre'],
@@ -306,6 +309,40 @@ export const MEDICAL_ABBREVIATIONS_CASE_SENSITIVE_TR: Record<string, string> = {
   Sx: 'semptomlar',
   Rx: 'reçete',
 };
+
+export const MEDICAL_IONS_AND_FORMULAS_TR: ReadonlyArray<[RegExp, string]> = [
+  // Uzun klinik bileşikler ve gazlar önce
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])NaHCO[3₃](?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/g, 'sodyum bikarbonat'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])CaCO[3₃](?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/g, 'kalsiyum karbonat'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])MgSO[4₄](?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/g, 'magnezyum sülfat'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])H[2₂]CO[3₃](?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/g, 'karbonik asit'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])NaCl(?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/g, 'sodyum klorür'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])KCl(?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/g, 'potasyum klorür'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])CO[2₂](?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/g, 'karbondioksit'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])H[2₂]O(?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/g, 'su'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])NH[3₃](?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/g, 'amonyak'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])O[2₂](?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/g, 'oksijen'],
+
+  // Anyonlar / asit-baz
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])HCO[3₃](?:[-⁻])?(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'bikarbonat'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])(?:H[2₂]PO[4₄][-⁻]|HPO[4₄](?:2[-⁻]|²⁻|[-⁻]{2})|PO[4₄](?:3[-⁻]|³⁻)?)(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'fosfat'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])SO[4₄](?:2[-⁻]|²⁻)?(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'sülfat'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])Cl(?:[-⁻])(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'klor'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])OH(?:[-⁻])(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'hidroksit'],
+
+  // Katyonlar (tek başına Ca veya K kanser/vitamin ile çakışabileceği için yalnız yüklü haller)
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])NH[4₄](?:[+⁺])(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'amonyum'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])Ca(?:2\+|\+2|\+\+|²⁺)(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'kalsiyum'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])Mg(?:2\+|\+2|\+\+|²⁺)(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'magnezyum'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])Zn(?:2\+|\+2|\+\+|²⁺)(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'çinko'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])Cu(?:2\+|\+2|\+\+|²⁺)(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'bakır'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])Fe(?:2\+|\+2|²⁺)(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'demir iki'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])Fe(?:3\+|\+3|³⁺)(?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'demir üç'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])Na[+⁺](?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'sodyum'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])K[+⁺](?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'potasyum'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])Li[+⁺](?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'lityum'],
+  [/(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])H[+⁺](?![A-Za-zÇĞİÖŞÜçğıöşü0-9+\-])/g, 'hidrojen iyonu'],
+];
 
 export const GENERAL_TURKISH_ABBR_TR: ReadonlyArray<[RegExp, string]> = [
   [/(?<![A-Za-zÇĞİÖŞÜçğıöşü])ör\.(?=\s|$)/gi, 'örneğin'],
