@@ -15,7 +15,7 @@ const createProposalSchema = z.object({
   ]),
   target_id: z.number().int().positive().nullable().optional(),
   term_id: z.number().int().positive(),
-  payload: z.record(z.unknown()),
+  payload: z.record(z.string(), z.unknown()),
   reason: z.string().trim().max(500).optional(),
   proposer_label: z.string().trim().max(40).optional(),
 });

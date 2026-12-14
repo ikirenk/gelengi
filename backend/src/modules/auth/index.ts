@@ -23,9 +23,7 @@ const registerSchema = z.object({
   selected_term_id: z.number().int().positive().nullable().optional(),
   registration_passcode: z.string().trim().max(128).optional(),
   kvkk_accepted: z.literal(true, {
-    errorMap: () => ({
-      message: 'Kayıt olmak için KVKK aydınlatma ve açık rıza onayını işaretlemelisiniz.',
-    }),
+    error: 'Kayıt olmak için KVKK aydınlatma ve açık rıza onayını işaretlemelisiniz.',
   }),
 });
 
