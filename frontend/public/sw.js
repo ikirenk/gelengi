@@ -1,4 +1,4 @@
-const CACHE_NAME = 'gelengi-v6';
+const CACHE_NAME = 'gelengi-v7';
 const APP_SHELL = ['/logo.svg', '/icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {
@@ -26,6 +26,23 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname === '/sw.js' || url.pathname === '/manifest.webmanifest') return;
+
+  // Önbellekli TTS ses dosyaları: Cache-first (sadece tam 200 yanıtları önbelleğe al)
+  if (url.pathname.startsWith('/api/tts/cache/')) {
+    if (request.headers.has('range')) return;
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        const networkRes = await fetch(request);
+        if (networkRes.status === 200 && networkRes.type === 'basic') {
+          cache.put(request, networkRes.clone());
+        }
+        return networkRes;
+      })
+    );
+    return;
+  }
 
   // API: Network-first (çevrimdışıysa önbellekten dön)
   if (url.pathname.startsWith('/api/')) {

@@ -1,0 +1,416 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Loader2,
+  Pause,
+  Play,
+  RotateCcw,
+  RotateCw,
+  Volume2,
+} from 'lucide-react';
+import { apiFetch } from '../api';
+import type { NoteReadingTab } from '../storage';
+
+interface Props {
+  topicId: number;
+  section: NoteReadingTab;
+  topicTitle: string;
+  hasContent: boolean;
+}
+
+interface TtsMetaResponse {
+  empty?: boolean;
+  status: 'empty' | 'unavailable' | 'idle' | 'generating' | 'ready' | 'failed';
+  audioUrl?: string;
+  engine?: string;
+  format?: string;
+  message?: string;
+  setupHint?: string;
+  error?: string;
+  charCount?: number;
+  estimatedSeconds?: number;
+  totalChunks?: number;
+  doneChunks?: number;
+}
+
+const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+const SPEED_STORAGE_KEY = 'gelengi_tts_playback_rate';
+
+function loadSavedSpeed(): number {
+  try {
+    const raw = localStorage.getItem(SPEED_STORAGE_KEY);
+    const parsed = raw ? Number(raw) : 1;
+    if (SPEED_OPTIONS.includes(parsed as (typeof SPEED_OPTIONS)[number])) {
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return 1;
+}
+
+function formatTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const total = Math.floor(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export const TopicTtsPlayer: React.FC<Props> = ({
+  topicId,
+  section,
+  topicTitle,
+  hasContent,
+}) => {
+  const [meta, setMeta] = useState<TtsMetaResponse | null>(null);
+  const [loadingMeta, setLoadingMeta] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [playbackRate, setPlaybackRate] = useState<number>(loadSavedSpeed);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [autoPlayWhenReady, setAutoPlayWhenReady] = useState(false);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const clearPoll = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  const applyPlaybackRate = (audio: HTMLAudioElement, rate: number) => {
+    audio.playbackRate = rate;
+    try {
+      audio.preservesPitch = true;
+      (audio as unknown as { webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
+    } catch {
+      // ignore
+    }
+  };
+
+  const fetchMeta = async (signal?: AbortSignal) => {
+    const res = await apiFetch<TtsMetaResponse>(
+      `/api/tts/topics/${topicId}/sections/${section}/meta`,
+      { signal }
+    );
+    setMeta(res);
+    return res;
+  };
+
+  // Konu veya sekme değişince oynatıcıyı sıfırla ve meta durumunu çek
+  useEffect(() => {
+    clearPoll();
+    setErrorMsg('');
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setAutoPlayWhenReady(false);
+
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute('src');
+      audioRef.current.load();
+    }
+
+    if (!hasContent) {
+      setMeta(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoadingMeta(true);
+    fetchMeta(controller.signal)
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setErrorMsg(err instanceof Error ? err.message : 'Ses durumu alınamadı.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingMeta(false);
+      });
+
+    return () => {
+      controller.abort();
+      clearPoll();
+    };
+  }, [topicId, section, hasContent]);
+
+  // Generating durumunda 1.5 sn aralıkla ilerlemeyi takip et
+  useEffect(() => {
+    clearPoll();
+    if (!hasContent || meta?.status !== 'generating') return;
+
+    const controller = new AbortController();
+    pollTimerRef.current = window.setTimeout(() => {
+      fetchMeta(controller.signal).catch((err) => {
+        if (controller.signal.aborted) return;
+        setErrorMsg(err instanceof Error ? err.message : 'Ses hazırlama durumu alınamadı.');
+      });
+    }, 1500);
+
+    return () => {
+      controller.abort();
+      clearPoll();
+    };
+  }, [meta?.status, meta?.doneChunks, topicId, section, hasContent]);
+
+  // Ses hazır olduğunda otomatik oynatma istenmişse başlat
+  useEffect(() => {
+    if (meta?.status === 'ready' && meta.audioUrl && autoPlayWhenReady && audioRef.current) {
+      const audio = audioRef.current;
+      if (audio.getAttribute('src') !== meta.audioUrl) {
+        audio.src = meta.audioUrl;
+      }
+      applyPlaybackRate(audio, playbackRate);
+      audio
+        .play()
+        .then(() => {
+          setAutoPlayWhenReady(false);
+        })
+        .catch(() => {
+          setAutoPlayWhenReady(false);
+        });
+    }
+  }, [meta?.status, meta?.audioUrl, autoPlayWhenReady, playbackRate]);
+
+  // Hız değişimini aktif audio elementine anında uygula
+  useEffect(() => {
+    try {
+      localStorage.setItem(SPEED_STORAGE_KEY, String(playbackRate));
+    } catch {
+      // ignore
+    }
+    if (audioRef.current) {
+      applyPlaybackRate(audioRef.current, playbackRate);
+    }
+  }, [playbackRate]);
+
+  if (!hasContent) return null;
+
+  const handleListenOrToggle = async () => {
+    setErrorMsg('');
+
+    // Hazır ses varsa oynat / duraklat
+    if (meta?.status === 'ready' && meta.audioUrl && audioRef.current) {
+      const audio = audioRef.current;
+      if (audio.getAttribute('src') !== meta.audioUrl) {
+        audio.src = meta.audioUrl;
+      }
+      applyPlaybackRate(audio, playbackRate);
+      if (audio.paused) {
+        try {
+          await audio.play();
+        } catch {
+          setErrorMsg('Tarayıcı ses oynatmayı engelledi, tekrar deneyin.');
+        }
+      } else {
+        audio.pause();
+      }
+      return;
+    }
+
+    if (meta?.status === 'generating' || starting) {
+      return;
+    }
+
+    // Sentezi başlat
+    setStarting(true);
+    setAutoPlayWhenReady(true);
+    try {
+      const res = await apiFetch<TtsMetaResponse>(
+        `/api/tts/topics/${topicId}/sections/${section}/synthesize`,
+        { method: 'POST' }
+      );
+      setMeta(res);
+    } catch (err) {
+      setAutoPlayWhenReady(false);
+      setErrorMsg(err instanceof Error ? err.message : 'Sesli okuma başlatılamadı.');
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const seekBy = (deltaSec: number) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const maxDur = Number.isFinite(audio.duration) ? audio.duration : duration;
+    const next = Math.max(0, Math.min(maxDur || 0, audio.currentTime + deltaSec));
+    audio.currentTime = next;
+    setCurrentTime(next);
+  };
+
+  const handleSeekInput = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const val = Number(e.target.value);
+    if (audioRef.current) {
+      audioRef.current.currentTime = val;
+    }
+    setCurrentTime(val);
+  };
+
+  const isGenerating = meta?.status === 'generating' || starting;
+  const isReady = meta?.status === 'ready' && Boolean(meta.audioUrl);
+  const isUnavailable = meta?.status === 'unavailable';
+  const progressText =
+    meta?.totalChunks && meta.totalChunks > 0
+      ? `${meta.doneChunks ?? 0}/${meta.totalChunks}`
+      : '';
+
+  return (
+    <div className="mt-3 rounded-xl border border-stone-200 bg-stone-50/90 px-3 py-2 text-xs dark:border-stone-700 dark:bg-stone-900/60">
+      <audio
+        ref={audioRef}
+        preload="none"
+        aria-label={`${topicTitle} sesli özeti`}
+        onLoadedMetadata={(e) => {
+          const el = e.currentTarget;
+          applyPlaybackRate(el, playbackRate);
+          setDuration(Number.isFinite(el.duration) ? el.duration : 0);
+        }}
+        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+        onEnded={() => setIsPlaying(false)}
+        onError={() => {
+          setIsPlaying(false);
+          setErrorMsg('Ses dosyası yüklenirken hata oluştu.');
+        }}
+      />
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={loadingMeta || isGenerating || isUnavailable}
+            onClick={handleListenOrToggle}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              isUnavailable
+                ? 'cursor-not-allowed bg-stone-200 text-stone-500 dark:bg-stone-800 dark:text-stone-400'
+                : isPlaying
+                  ? 'bg-amber-600 text-white hover:bg-amber-700'
+                  : 'bg-clinic-teal text-white hover:bg-emerald-800 disabled:opacity-60'
+            }`}
+          >
+            {isGenerating ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>Ses hazırlanıyor{progressText ? ` (${progressText})` : '...'}</span>
+              </>
+            ) : isPlaying ? (
+              <>
+                <Pause className="h-3.5 w-3.5" />
+                <span>Duraklat</span>
+              </>
+            ) : (
+              <>
+                <Volume2 className="h-3.5 w-3.5" />
+                <span>{isReady ? (currentTime > 0 ? 'Devam Et' : 'Sesli Dinle') : 'Sesli Dinle'}</span>
+              </>
+            )}
+          </button>
+
+          {isReady && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => seekBy(-15)}
+                title="15 saniye geri sar"
+                className="inline-flex items-center gap-0.5 rounded-lg border border-stone-200 bg-white px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200"
+              >
+                <RotateCcw className="h-3 w-3" />
+                15s
+              </button>
+              <button
+                type="button"
+                onClick={() => seekBy(15)}
+                title="15 saniye ileri sar"
+                className="inline-flex items-center gap-0.5 rounded-lg border border-stone-200 bg-white px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200"
+              >
+                15s
+                <RotateCw className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
+          {!isReady && !isUnavailable && !isGenerating && meta?.estimatedSeconds ? (
+            <span className="text-[11px] text-stone-500 dark:text-stone-400">
+              ~{formatTime(meta.estimatedSeconds)} tahmini süre
+            </span>
+          ) : null}
+
+          {isUnavailable && (
+            <span
+              className="inline-flex items-center gap-1 text-[11px] text-stone-500 dark:text-stone-400"
+              title={meta?.setupHint ? `Kurulum komutu: ${meta.setupHint}` : undefined}
+            >
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              {meta?.message || 'Sunucuda sesli okuma modeli henüz kurulu değil.'}
+            </span>
+          )}
+        </div>
+
+        {/* Hız ayarı (her zaman erişilebilir) */}
+        <div className="flex items-center gap-1">
+          <span className="text-[11px] font-semibold text-stone-500 dark:text-stone-400">Hız:</span>
+          <div className="flex flex-wrap items-center gap-0.5">
+            {SPEED_OPTIONS.map((rate) => (
+              <button
+                key={rate}
+                type="button"
+                onClick={() => setPlaybackRate(rate)}
+                className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold transition ${
+                  playbackRate === rate
+                    ? 'bg-clinic-teal text-white'
+                    : 'bg-white text-stone-600 hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700'
+                }`}
+              >
+                {rate}x
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {isReady && (isPlaying || currentTime > 0 || duration > 0) && (
+        <div className="mt-2 flex items-center gap-2">
+          <span className="w-10 text-right font-mono text-[11px] text-stone-500">
+            {formatTime(currentTime)}
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={duration > 0 ? duration : meta?.estimatedSeconds || 1}
+            step={0.5}
+            value={currentTime}
+            onChange={handleSeekInput}
+            aria-label="Ses oynatma konumu"
+            className="h-1.5 w-full cursor-pointer accent-clinic-teal"
+          />
+          <span className="w-10 font-mono text-[11px] text-stone-500">
+            {formatTime(duration > 0 ? duration : meta?.estimatedSeconds || 0)}
+          </span>
+        </div>
+      )}
+
+      {(errorMsg || meta?.status === 'failed') && (
+        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-300">
+          <span className="inline-flex items-center gap-1">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            {errorMsg || meta?.error || 'Ses sentezi başarısız oldu.'}
+          </span>
+          <button
+            type="button"
+            onClick={handleListenOrToggle}
+            className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 font-semibold text-rose-700 hover:bg-rose-100 dark:bg-stone-800 dark:text-rose-200"
+          >
+            <Play className="h-3 w-3" />
+            Tekrar Dene
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};

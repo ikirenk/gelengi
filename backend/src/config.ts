@@ -20,6 +20,13 @@ export interface AppConfig {
   nodeEnv: string;
   adminUsername?: string;
   adminPassword?: string;
+  ttsCacheDir: string;
+  ttsModelDir: string;
+  ttsEngine: 'auto' | 'supertonic' | 'piper' | 'mock' | 'disabled';
+  ttsAudioFormat: 'opus' | 'mp3' | 'm4a' | 'wav';
+  ttsNumThreads: number;
+  ttsSpeakerId: number;
+  ttsWorkerIdleMs: number;
 }
 
 function resolvePersistentSecret(dataDir: string): string {
@@ -47,6 +54,19 @@ export function loadConfig(): AppConfig {
   const transcriptionProvider =
     providerRaw === 'openai' || providerRaw === 'local_whisper' ? providerRaw : 'mock';
 
+  const ttsEngineRaw = process.env.TTS_ENGINE || 'auto';
+  const ttsEngine =
+    ttsEngineRaw === 'supertonic' ||
+    ttsEngineRaw === 'piper' ||
+    ttsEngineRaw === 'mock' ||
+    ttsEngineRaw === 'disabled'
+      ? ttsEngineRaw
+      : 'auto';
+
+  const ttsFormatRaw = process.env.TTS_AUDIO_FORMAT || 'opus';
+  const ttsAudioFormat =
+    ttsFormatRaw === 'mp3' || ttsFormatRaw === 'm4a' || ttsFormatRaw === 'wav' ? ttsFormatRaw : 'opus';
+
   return {
     port: Number(process.env.PORT || 3001),
     dataDir,
@@ -62,5 +82,12 @@ export function loadConfig(): AppConfig {
     nodeEnv: process.env.NODE_ENV || 'development',
     adminUsername: process.env.ADMIN_USERNAME?.trim() || '',
     adminPassword: process.env.ADMIN_PASSWORD || '',
+    ttsCacheDir: path.join(dataDir, 'tts-cache'),
+    ttsModelDir: path.resolve(process.env.TTS_MODEL_DIR || path.join(dataDir, 'tts-models')),
+    ttsEngine,
+    ttsAudioFormat,
+    ttsNumThreads: Math.max(1, Number(process.env.TTS_NUM_THREADS || 2)),
+    ttsSpeakerId: Math.max(0, Number(process.env.TTS_SPEAKER_ID || 0)),
+    ttsWorkerIdleMs: Math.max(10_000, Number(process.env.TTS_WORKER_IDLE_MS || 300_000)),
   };
 }

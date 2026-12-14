@@ -29,6 +29,13 @@ beforeAll(() => {
     localWhisperUrl: '',
     corsOrigin: '*',
     nodeEnv: 'test',
+    ttsCacheDir: path.join(tmpDir, 'tts-cache'),
+    ttsModelDir: path.join(tmpDir, 'tts-models'),
+    ttsEngine: 'mock',
+    ttsAudioFormat: 'wav',
+    ttsNumThreads: 1,
+    ttsSpeakerId: 0,
+    ttsWorkerIdleMs: 60_000,
   };
   const instance = createApp(config);
   app = instance.app;
@@ -1355,5 +1362,56 @@ describe('Gelengi API entegrasyon testleri', () => {
       .send('{bad-json');
     expect(badJsonRes.status).toBe(400);
     expect(badJsonRes.body.error).toBe('Geçersiz JSON isteği.');
+  });
+
+  it('TTS sesli okuma uç noktaları metni normalize edip önbellekli ses dosyası üretir ve sunar', async () => {
+    const statusRes = await request(app).get('/api/tts/status');
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.body.enabled).toBe(true);
+    expect(statusRes.body.ready).toBe(true);
+    expect(statusRes.body.engine).toBe('mock');
+
+    const topicRow = db.prepare('SELECT id FROM topics ORDER BY id ASC LIMIT 1').get() as {
+      id: number;
+    };
+    expect(topicRow?.id).toBeGreaterThan(0);
+
+    const metaBefore = await request(app).get(`/api/tts/topics/${topicRow.id}/sections/ozet/meta`);
+    expect(metaBefore.status).toBe(200);
+    expect(metaBefore.body.empty).toBe(false);
+    expect(['idle', 'ready']).toContain(metaBefore.body.status);
+
+    const synthRes = await request(app)
+      .post(`/api/tts/topics/${topicRow.id}/sections/ozet/synthesize`)
+      .send();
+    expect([200, 202]).toContain(synthRes.status);
+
+    let audioUrl: string | undefined = synthRes.body.audioUrl;
+    for (let i = 0; i < 20 && !audioUrl; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const poll = await request(app).get(`/api/tts/topics/${topicRow.id}/sections/ozet/meta`);
+      if (poll.body.status === 'ready') {
+        audioUrl = poll.body.audioUrl;
+      }
+    }
+    expect(audioUrl).toBeTruthy();
+
+    // İkinci sentez çağrısı önbellekten anında 200 ready dönmeli
+    const secondSynth = await request(app)
+      .post(`/api/tts/topics/${topicRow.id}/sections/ozet/synthesize`)
+      .send();
+    expect(secondSynth.status).toBe(200);
+    expect(secondSynth.body.status).toBe('ready');
+    expect(secondSynth.body.audioUrl).toBe(audioUrl);
+
+    const audioRes = await request(app).get(audioUrl!);
+    expect(audioRes.status).toBe(200);
+    expect(audioRes.headers['content-type']).toMatch(/^audio\//);
+
+    // Path traversal / geçersiz dosya adı reddedilmeli
+    const badCache = await request(app).get('/api/tts/cache/../../etc/passwd');
+    expect([400, 404]).toContain(badCache.status);
+    const badName = await request(app).get('/api/tts/cache/not-a-valid-hash.wav');
+    expect(badName.status).toBe(400);
   });
 });

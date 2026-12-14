@@ -13,6 +13,7 @@ import { createFeaturesRouter } from './features/index.js';
 import { createModerationRouter } from './moderation/index.js';
 import { createAuditRouter } from './audit/index.js';
 import { createAdminRouter } from './admin/index.js';
+import { createTtsRouter } from './tts/index.js';
 
 export interface AppModule {
   name: string;
@@ -25,6 +26,7 @@ export const MODULE_REGISTRY: AppModule[] = [
   { name: 'curriculum', mountPath: '/api/curriculum', createRouter: createCurriculumRouter },
   { name: 'notes', mountPath: '/api/notes', createRouter: createNotesRouter },
   { name: 'audio', mountPath: '/api/audio', createRouter: createAudioRouter },
+  { name: 'tts', mountPath: '/api/tts', createRouter: createTtsRouter },
   { name: 'proposals', mountPath: '/api/proposals', createRouter: createProposalsRouter },
   { name: 'flashcards', mountPath: '/api/flashcards', createRouter: createFlashcardsRouter },
   { name: 'oral', mountPath: '/api/oral', createRouter: createOralRouter },

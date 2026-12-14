@@ -28,6 +28,7 @@ import { ContentDisclaimerBox } from '../components/LegalNoticeModal';
 import { ClozeProvider, MarkdownBlock } from '../components/MarkdownBlock';
 import { PersonalScratchpad } from '../components/PersonalScratchpad';
 import { RsvpReaderModal } from '../components/RsvpReaderModal';
+import { TopicTtsPlayer } from '../components/TopicTtsPlayer';
 import {
   canUserModerateTerm,
   clearTopicScrollProgress,
@@ -855,6 +856,15 @@ export const TopicDetailPage: React.FC<Props> = ({
                 </button>
               ))}
             </div>
+
+            {isNoteReadingTab(tab) && (
+              <TopicTtsPlayer
+                topicId={topic.id}
+                section={tab}
+                topicTitle={topic.title}
+                hasContent={rsvpMarkdown.trim().length > 0}
+              />
+            )}
 
             {resumedBanner && resumedBanner.tab === tab && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200">
