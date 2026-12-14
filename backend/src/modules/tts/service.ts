@@ -12,8 +12,8 @@ import { NORMALIZER_VERSION } from './textNormalizer.js';
 const execFileAsync = promisify(execFile);
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(CURRENT_DIR, '../../..');
-const WORKER_SCRIPT_PATH = path.join(REPO_ROOT, 'scripts', 'tts-worker.mjs');
+const REPO_ROOT = path.resolve(CURRENT_DIR, '../../../..');
+export const WORKER_SCRIPT_PATH = path.join(REPO_ROOT, 'scripts', 'tts-worker.mjs');
 
 export type TtsAudioExt = 'ogg' | 'mp3' | 'm4a' | 'wav';
 

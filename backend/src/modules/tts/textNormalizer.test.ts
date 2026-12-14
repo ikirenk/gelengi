@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { WORKER_SCRIPT_PATH } from './service.js';
 import { normalizeMedicalMarkdownForTts, splitIntoTtsChunks } from './textNormalizer.js';
 
 describe('Türkçe tıbbi TTS ön işleme katmanı', () => {
@@ -61,5 +63,9 @@ describe('Türkçe tıbbi TTS ön işleme katmanı', () => {
     for (const chunk of chunks) {
       expect(chunk.length).toBeLessThanOrEqual(120);
     }
+  });
+
+  it('TTS worker betik yolunu repo kökünden doğru çözümler', () => {
+    expect(fs.existsSync(WORKER_SCRIPT_PATH)).toBe(true);
   });
 });
