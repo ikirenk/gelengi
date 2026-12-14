@@ -1494,4 +1494,68 @@ describe('Gelengi API entegrasyon testleri', () => {
     const badName = await request(app).get('/api/tts/cache/not-a-valid-hash.wav');
     expect(badName.status).toBe(400);
   });
+
+  it('cihazlar arası kaldığın yer (okuma, RSVP, TTS ses) senkronizasyonunu alan bazlı LWW ile birleştirir', async () => {
+    const topicRow = db.prepare('SELECT id FROM topics ORDER BY id ASC LIMIT 1').get() as {
+      id: number;
+    };
+
+    const unauthList = await request(app).get('/api/notes/reading-progress');
+    expect(unauthList.status).toBe(401);
+    const unauthPut = await request(app)
+      .put(`/api/notes/topics/${topicRow.id}/reading-progress`)
+      .send({ lastTab: 'ozet' });
+    expect(unauthPut.status).toBe(401);
+
+    const token = await loginAs('demo_ogrenci');
+
+    // Cihaz A: ozet sekmesinde %42 kaydırma konumu gönderir (t=2000)
+    const devA = await request(app)
+      .put(`/api/notes/topics/${topicRow.id}/reading-progress`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        lastTab: 'ozet',
+        lastOpenedAt: 2000,
+        scrollByTab: {
+          ozet: { scrollY: 640, ratio: 0.42, updatedAt: 2000 },
+        },
+      });
+    expect(devA.status).toBe(200);
+    expect(devA.body.progress.scrollByTab.ozet.ratio).toBe(0.42);
+
+    // Cihaz B: daha eski bir ozet kaydırması (t=1000) + daha yeni super sekmesi TTS konumu (t=3000) gönderir
+    const devB = await request(app)
+      .put(`/api/notes/topics/${topicRow.id}/reading-progress`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        lastTab: 'super',
+        lastOpenedAt: 3000,
+        scrollByTab: {
+          ozet: { scrollY: 100, ratio: 0.1, updatedAt: 1000 },
+        },
+        ttsByTab: {
+          super: { positionSec: 75.5, durationSec: 180, updatedAt: 3000 },
+        },
+      });
+    expect(devB.status).toBe(200);
+    expect(devB.body.progress.lastTab).toBe('super');
+    expect(devB.body.progress.scrollByTab.ozet.ratio).toBe(0.42);
+    expect(devB.body.progress.ttsByTab.super.positionSec).toBe(75.5);
+
+    const single = await request(app)
+      .get(`/api/notes/topics/${topicRow.id}/reading-progress`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(single.status).toBe(200);
+    expect(single.body.progress.scrollByTab.ozet.ratio).toBe(0.42);
+    expect(single.body.progress.ttsByTab.super.positionSec).toBe(75.5);
+
+    const listRes = await request(app)
+      .get('/api/notes/reading-progress')
+      .set('Authorization', `Bearer ${token}`);
+    expect(listRes.status).toBe(200);
+    const hit = listRes.body.items.find((it: { topic_id: number }) => it.topic_id === topicRow.id);
+    expect(hit).toBeTruthy();
+    expect(hit.last_tab).toBe('super');
+    expect(hit.progress.ttsByTab.super.positionSec).toBe(75.5);
+  });
 });

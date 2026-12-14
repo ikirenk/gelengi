@@ -62,6 +62,106 @@ const playlistItemSchema = z.object({
   item_id: z.number().int().positive(),
 });
 
+const noteTabEnum = z.enum(['ozet', 'super', 'sozlu']);
+type NoteReadingTab = z.infer<typeof noteTabEnum>;
+
+const scrollEntrySchema = z.object({
+  scrollY: z.number().min(0).max(500000),
+  ratio: z.number().min(0).max(1),
+  updatedAt: z.number().min(0),
+});
+
+const rsvpEntrySchema = z.object({
+  wordIndex: z.number().int().min(0).max(500000),
+  totalWords: z.number().int().min(1).max(500000),
+  updatedAt: z.number().min(0),
+});
+
+const ttsEntrySchema = z.object({
+  positionSec: z.number().min(0).max(86400),
+  durationSec: z.number().min(0).max(86400),
+  updatedAt: z.number().min(0),
+});
+
+const tabRecord = <T extends z.ZodTypeAny>(entrySchema: T) =>
+  z.object({
+    ozet: entrySchema.optional(),
+    super: entrySchema.optional(),
+    sozlu: entrySchema.optional(),
+  });
+
+const readingProgressSchema = z.object({
+  lastTab: noteTabEnum.optional(),
+  lastOpenedAt: z.number().min(0).optional(),
+  scrollByTab: tabRecord(scrollEntrySchema).optional(),
+  rsvpByTab: tabRecord(rsvpEntrySchema).optional(),
+  ttsByTab: tabRecord(ttsEntrySchema).optional(),
+});
+
+type ReadingProgressPayload = z.infer<typeof readingProgressSchema>;
+
+const READING_TABS: readonly NoteReadingTab[] = ['ozet', 'super', 'sozlu'];
+
+function latestTimestampOf(p: ReadingProgressPayload): number {
+  let latest = p.lastOpenedAt || 0;
+  for (const tab of READING_TABS) {
+    const s = p.scrollByTab?.[tab];
+    if (s && s.updatedAt > latest) latest = s.updatedAt;
+    const r = p.rsvpByTab?.[tab];
+    if (r && r.updatedAt > latest) latest = r.updatedAt;
+    const t = p.ttsByTab?.[tab];
+    if (t && t.updatedAt > latest) latest = t.updatedAt;
+  }
+  return latest;
+}
+
+function mergeTabMaps<T extends { updatedAt: number }>(
+  a?: Partial<Record<NoteReadingTab, T>>,
+  b?: Partial<Record<NoteReadingTab, T>>
+): Partial<Record<NoteReadingTab, T>> | undefined {
+  const out: Partial<Record<NoteReadingTab, T>> = {};
+  let hasAny = false;
+  for (const tab of READING_TABS) {
+    const va = a?.[tab];
+    const vb = b?.[tab];
+    if (va && vb) {
+      out[tab] = vb.updatedAt >= va.updatedAt ? vb : va;
+      hasAny = true;
+    } else if (va || vb) {
+      out[tab] = (va || vb)!;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function mergeReadingProgress(
+  existing: ReadingProgressPayload,
+  incoming: ReadingProgressPayload
+): ReadingProgressPayload {
+  const existingTs = latestTimestampOf(existing);
+  const incomingTs = latestTimestampOf(incoming);
+  const lastTab =
+    incomingTs >= existingTs
+      ? incoming.lastTab ?? existing.lastTab
+      : existing.lastTab ?? incoming.lastTab;
+  const lastOpenedAt = Math.max(existing.lastOpenedAt || 0, incoming.lastOpenedAt || 0);
+
+  return {
+    ...(lastTab ? { lastTab } : {}),
+    ...(lastOpenedAt > 0 ? { lastOpenedAt } : {}),
+    ...(mergeTabMaps(existing.scrollByTab, incoming.scrollByTab)
+      ? { scrollByTab: mergeTabMaps(existing.scrollByTab, incoming.scrollByTab) }
+      : {}),
+    ...(mergeTabMaps(existing.rsvpByTab, incoming.rsvpByTab)
+      ? { rsvpByTab: mergeTabMaps(existing.rsvpByTab, incoming.rsvpByTab) }
+      : {}),
+    ...(mergeTabMaps(existing.ttsByTab, incoming.ttsByTab)
+      ? { ttsByTab: mergeTabMaps(existing.ttsByTab, incoming.ttsByTab) }
+      : {}),
+  };
+}
+
 const backupImportSchema = z.object({
   personal_notes: z
     .array(
@@ -1151,6 +1251,138 @@ export function createNotesRouter({ db, config }: ModuleContext): Router {
 
     tx();
     res.json({ ok: true, restored });
+  });
+
+  // Cihazlar arası kaldığın yer (okuma, RSVP, TTS ses) senkronizasyonu
+  router.get('/reading-progress', requireAuth, (req, res) => {
+    const rows = db
+      .prepare(
+        `
+        SELECT
+          rp.topic_id,
+          t.title AS topic_title,
+          c.name AS course_name,
+          rp.last_tab,
+          rp.progress_json,
+          rp.updated_at_ms
+        FROM user_reading_progress rp
+        JOIN topics t ON t.id = rp.topic_id
+        JOIN courses c ON c.id = t.course_id
+        WHERE rp.user_id = ?
+        ORDER BY rp.updated_at_ms DESC
+        LIMIT 100
+      `
+      )
+      .all(req.user!.id) as Array<{
+      topic_id: number;
+      topic_title: string;
+      course_name: string;
+      last_tab: NoteReadingTab;
+      progress_json: string;
+      updated_at_ms: number;
+    }>;
+
+    const items = rows.map((row) => {
+      let progress: ReadingProgressPayload = {};
+      try {
+        progress = JSON.parse(row.progress_json || '{}') as ReadingProgressPayload;
+      } catch {
+        progress = {};
+      }
+      return {
+        topic_id: row.topic_id,
+        topic_title: row.topic_title,
+        course_name: row.course_name,
+        last_tab: row.last_tab,
+        progress,
+        updated_at_ms: row.updated_at_ms,
+      };
+    });
+
+    res.json({ items });
+  });
+
+  router.get('/topics/:id/reading-progress', requireAuth, (req, res) => {
+    const topicId = Number(req.params.id);
+    if (!Number.isInteger(topicId) || topicId <= 0) {
+      return res.status(400).json({ error: 'Geçersiz konu kimliği.' });
+    }
+    const row = db
+      .prepare(
+        'SELECT last_tab, progress_json, updated_at_ms FROM user_reading_progress WHERE user_id = ? AND topic_id = ?'
+      )
+      .get(req.user!.id, topicId) as
+      | { last_tab: NoteReadingTab; progress_json: string; updated_at_ms: number }
+      | undefined;
+
+    if (!row) {
+      return res.json({ progress: null, updated_at_ms: 0 });
+    }
+
+    let progress: ReadingProgressPayload = {};
+    try {
+      progress = JSON.parse(row.progress_json || '{}') as ReadingProgressPayload;
+    } catch {
+      progress = {};
+    }
+    if (!progress.lastTab && row.last_tab) {
+      progress.lastTab = row.last_tab;
+    }
+
+    return res.json({ progress, updated_at_ms: row.updated_at_ms });
+  });
+
+  router.put('/topics/:id/reading-progress', requireAuth, (req, res) => {
+    const topicId = Number(req.params.id);
+    if (!Number.isInteger(topicId) || topicId <= 0) {
+      return res.status(400).json({ error: 'Geçersiz konu kimliği.' });
+    }
+    const topicExists = db.prepare('SELECT id FROM topics WHERE id = ?').get(topicId);
+    if (!topicExists) {
+      return res.status(404).json({ error: 'Konu bulunamadı.' });
+    }
+
+    const parsed = readingProgressSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Geçersiz okuma konumu verisi.' });
+    }
+
+    const existingRow = db
+      .prepare(
+        'SELECT last_tab, progress_json, updated_at_ms FROM user_reading_progress WHERE user_id = ? AND topic_id = ?'
+      )
+      .get(req.user!.id, topicId) as
+      | { last_tab: NoteReadingTab; progress_json: string; updated_at_ms: number }
+      | undefined;
+
+    let existingProgress: ReadingProgressPayload = {};
+    if (existingRow) {
+      try {
+        existingProgress = JSON.parse(existingRow.progress_json || '{}') as ReadingProgressPayload;
+      } catch {
+        existingProgress = {};
+      }
+      if (!existingProgress.lastTab && existingRow.last_tab) {
+        existingProgress.lastTab = existingRow.last_tab;
+      }
+    }
+
+    const merged = mergeReadingProgress(existingProgress, parsed.data);
+    const effectiveLastTab: NoteReadingTab = merged.lastTab || 'ozet';
+    const updatedAtMs = Math.max(latestTimestampOf(merged), existingRow?.updated_at_ms || 0, Date.now());
+
+    db.prepare(
+      `
+      INSERT INTO user_reading_progress (user_id, topic_id, last_tab, progress_json, updated_at_ms)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, topic_id) DO UPDATE SET
+        last_tab = excluded.last_tab,
+        progress_json = excluded.progress_json,
+        updated_at_ms = excluded.updated_at_ms
+    `
+    ).run(req.user!.id, topicId, effectiveLastTab, JSON.stringify(merged), updatedAtMs);
+
+    return res.json({ progress: merged, updated_at_ms: updatedAtMs });
   });
 
   return router;

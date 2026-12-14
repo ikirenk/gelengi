@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Save,
   Share2,
+  Sparkles,
   Trash2,
   X,
   ZoomIn,
@@ -21,10 +22,11 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { ContentDisclaimerBox } from './LegalNoticeModal';
+import { RainbowLaserOverlay } from './RainbowLaserOverlay';
 import type { SharedTopicNote, User } from '../types';
 
 export type ScratchpadTabKey = 'ozet' | 'super' | 'sozlu';
-type ToolMode = 'scroll' | 'pen' | 'highlighter' | 'arrow' | 'eraser';
+type ToolMode = 'scroll' | 'pen' | 'highlighter' | 'arrow' | 'eraser' | 'laser';
 
 interface Props {
   topicId: number;
@@ -94,10 +96,17 @@ function isStylusEraserEvent(e: {
   buttons: number;
 }): boolean {
   if (e.pointerType !== 'pen') return false;
-  // W3C Pointer Events:
-  // button === 5 or (buttons & 32): Pen Eraser (inverted tip / Android TOOL_TYPE_ERASER / Surface eraser)
-  // button === 2 or (buttons & 2): Stylus barrel/side button (Samsung S-Pen, Wacom, Surface side button)
-  return e.button === 5 || e.button === 2 || (e.buttons & 32) !== 0 || (e.buttons & 2) !== 0;
+  // W3C Pointer Events (tüm kalem 1./2. yan tuşları ve ters silgi uçları):
+  // button 1 (orta/2. tuş), button 2 (sağ/1. yan tuş), button 3-4 (XButton1/2), button 5 (silgi ucu)
+  // buttons bitmask: 2 (sağ), 4 (orta), 8 (X1), 16 (X2), 32 (eraser)
+  return (
+    e.button === 1 ||
+    e.button === 2 ||
+    e.button === 3 ||
+    e.button === 4 ||
+    e.button === 5 ||
+    (e.buttons & (2 | 4 | 8 | 16 | 32)) !== 0
+  );
 }
 
 function escapeHtml(text: string): string {
@@ -514,6 +523,8 @@ export const PersonalScratchpad: React.FC<Props> = ({
   const [penOnly, setPenOnly] = useState(true);
   const [eraserMode, setEraserMode] = useState<'object' | 'normal'>('object');
   const [eraserSize, setEraserSize] = useState<number>(18);
+  const [eraserOnlyHighlighter, setEraserOnlyHighlighter] = useState(false);
+  const [readModeLaser, setReadModeLaser] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [canUndo, setCanUndo] = useState(false);
   const [stylusButtonErasing, setStylusButtonErasing] = useState(false);
@@ -521,8 +532,10 @@ export const PersonalScratchpad: React.FC<Props> = ({
 
   const eraserModeRef = useRef<'object' | 'normal'>('object');
   const eraserSizeRef = useRef<number>(18);
+  const eraserOnlyHighlighterRef = useRef(false);
   eraserModeRef.current = eraserMode;
   eraserSizeRef.current = eraserSize;
+  eraserOnlyHighlighterRef.current = eraserOnlyHighlighter;
 
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [loaded, setLoaded] = useState(false);
@@ -923,6 +936,10 @@ export const PersonalScratchpad: React.FC<Props> = ({
       const r = eraserSizeRef.current;
       const next: Stroke[] = [];
       for (const s of curr) {
+        if (eraserOnlyHighlighterRef.current && s.tool !== 'highlighter') {
+          next.push(s);
+          continue;
+        }
         const pieces = splitStrokeAtEraser(s, pt.x, pt.y, r);
         if (pieces.length !== 1 || pieces[0] !== s) {
           changed = true;
@@ -931,7 +948,12 @@ export const PersonalScratchpad: React.FC<Props> = ({
       }
       remaining = next;
     } else {
-      remaining = curr.filter((s) => !hitTestStroke(s, pt.x, pt.y));
+      remaining = curr.filter((s) => {
+        if (eraserOnlyHighlighterRef.current && s.tool !== 'highlighter') {
+          return true;
+        }
+        return !hitTestStroke(s, pt.x, pt.y);
+      });
       changed = remaining.length !== curr.length;
     }
 
@@ -962,7 +984,8 @@ export const PersonalScratchpad: React.FC<Props> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (isViewer || tool === 'scroll') return;
+    const stylusEraser = isStylusEraserEvent(e);
+    if (isViewer || tool === 'laser' || (tool === 'scroll' && !stylusEraser)) return;
 
     if (e.pointerType === 'touch') {
       activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1007,7 +1030,6 @@ export const PersonalScratchpad: React.FC<Props> = ({
 
     const rect = e.currentTarget.getBoundingClientRect();
     const pt = getPointFromClient(e.clientX, e.clientY, rect);
-    const stylusEraser = isStylusEraserEvent(e);
 
     if (tool === 'eraser' || stylusEraser) {
       isErasingRef.current = true;
@@ -1141,14 +1163,20 @@ export const PersonalScratchpad: React.FC<Props> = ({
     }
     if (added) {
       updateActiveStrokeDom(stroke);
-      if (stroke.tool === 'pen' && stroke.points.length >= 6) {
+      if ((stroke.tool === 'pen' || stroke.tool === 'highlighter') && stroke.points.length >= 6) {
         const anchor = holdAnchorRef.current;
         if (!anchor || Math.hypot(latestPt.x - anchor.x, latestPt.y - anchor.y) >= 5) {
           holdAnchorRef.current = latestPt;
           clearHoldTimer();
           holdTimerRef.current = window.setTimeout(() => {
             const curStroke = drawingStrokeRef.current;
-            if (!curStroke || curStroke.tool !== 'pen' || strokeSnappedRef.current) return;
+            if (
+              !curStroke ||
+              (curStroke.tool !== 'pen' && curStroke.tool !== 'highlighter') ||
+              strokeSnappedRef.current
+            ) {
+              return;
+            }
             const snapped = trySnapStroke(curStroke.points);
             if (snapped) {
               strokeSnappedRef.current = true;
@@ -1520,6 +1548,19 @@ export const PersonalScratchpad: React.FC<Props> = ({
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
+              onClick={() => setReadModeLaser((v) => !v)}
+              title="Okurken altını geçici olarak gökkuşağı lazerle çiz"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-semibold transition ${
+                readModeLaser
+                  ? 'border-fuchsia-400 bg-gradient-to-r from-rose-500 via-amber-500 to-cyan-500 text-white shadow-sm'
+                  : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Lazer İşaretçi
+            </button>
+            <button
+              type="button"
               onClick={handleExportPdf}
               className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 font-semibold text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
             >
@@ -1539,9 +1580,10 @@ export const PersonalScratchpad: React.FC<Props> = ({
 
         <div
           ref={contentWrapRef}
-          className="rounded-xl border border-stone-200 bg-white p-4 dark:border-stone-700 dark:bg-stone-900/70"
+          className="relative rounded-xl border border-stone-200 bg-white p-4 dark:border-stone-700 dark:bg-stone-900/70"
         >
           {children}
+          <RainbowLaserOverlay active={readModeLaser} />
         </div>
 
         <section className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50/70 p-3 dark:border-stone-700 dark:bg-stone-900/50">
@@ -1688,7 +1730,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => setTool('eraser')}
-              title="Obje Silgisi (Dokunduğun çizgiyi siler — Kalem yan düğmesiyle anlık silgi)"
+              title="Silgi (Kalem yan düğmesiyle anlık silgi)"
               className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
                 tool === 'eraser' || stylusButtonErasing
                   ? 'bg-amber-100 text-amber-900 shadow-sm dark:bg-amber-950 dark:text-amber-200'
@@ -1697,6 +1739,19 @@ export const PersonalScratchpad: React.FC<Props> = ({
             >
               <Eraser className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Silgi</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTool('laser')}
+              title="Gökkuşağı Lazer İşaretçi (Geçici olarak parlar ve kaybolur)"
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold ${
+                tool === 'laser'
+                  ? 'bg-gradient-to-r from-rose-500 via-amber-500 to-cyan-500 text-white shadow-sm'
+                  : 'text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Lazer</span>
             </button>
           </div>
 
@@ -1764,6 +1819,18 @@ export const PersonalScratchpad: React.FC<Props> = ({
                   <option value={30}>Büyük (30px)</option>
                 </select>
               )}
+              <button
+                type="button"
+                onClick={() => setEraserOnlyHighlighter((v) => !v)}
+                title="Açıkken kalem çizgilerine dokunmadan yalnızca fosforlu vurguları siler"
+                className={`rounded px-2 py-0.5 text-[11px] font-semibold transition ${
+                  eraserOnlyHighlighter
+                    ? 'bg-yellow-300 text-amber-950 shadow-sm'
+                    : 'text-stone-700 hover:bg-amber-100 dark:text-stone-300 dark:hover:bg-amber-900/40'
+                }`}
+              >
+                Sadece Fosforlu
+              </button>
             </div>
           )}
 
@@ -2113,6 +2180,9 @@ export const PersonalScratchpad: React.FC<Props> = ({
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
               onPointerLeave={handlePointerLeave}
+              onAuxClick={(e) => {
+                if (!isViewer) e.preventDefault();
+              }}
               onContextMenu={(e) => {
                 if (!isViewer) e.preventDefault();
               }}
@@ -2122,8 +2192,13 @@ export const PersonalScratchpad: React.FC<Props> = ({
                 width: `${LOGICAL_WIDTH}px`,
                 height: `${logicalHeight}px`,
                 zIndex: 10,
-                pointerEvents: isViewer || tool === 'scroll' ? 'none' : 'auto',
-                touchAction: isViewer || tool === 'scroll' ? 'auto' : penOnly ? 'pan-x pan-y' : 'none',
+                pointerEvents: isViewer || tool === 'scroll' || tool === 'laser' ? 'none' : 'auto',
+                touchAction:
+                  isViewer || tool === 'scroll' || tool === 'laser'
+                    ? 'auto'
+                    : penOnly
+                      ? 'pan-x pan-y'
+                      : 'none',
                 cursor:
                   isViewer || tool === 'scroll'
                     ? 'text'
@@ -2141,6 +2216,7 @@ export const PersonalScratchpad: React.FC<Props> = ({
                 visibility="hidden"
               />
             </svg>
+            {!isViewer && <RainbowLaserOverlay active={tool === 'laser'} penOnly={penOnly} />}
           </div>
         </div>
       </div>

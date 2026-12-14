@@ -32,7 +32,11 @@ import {
   WelcomeModal,
   type BeforeInstallPromptEvent,
 } from './components/WelcomeModal';
-import { getAnonSelectedTermId, setAnonSelectedTermId } from './storage';
+import {
+  getAnonSelectedTermId,
+  pullAllReadingProgressFromServer,
+  setAnonSelectedTermId,
+} from './storage';
 import { DashboardPage, type NavTab } from './modules/DashboardPage';
 import { SyllabusPage } from './modules/SyllabusPage';
 import { TopicDetailPage } from './modules/TopicDetailPage';
@@ -167,6 +171,18 @@ export function App() {
       })
       .finally(() => setAuthChecked(true));
   }, []);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    pullAllReadingProgressFromServer().catch(() => undefined);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        pullAllReadingProgressFromServer().catch(() => undefined);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [user?.id]);
 
   useEffect(() => {
     if (!authChecked) return;

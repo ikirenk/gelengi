@@ -36,6 +36,7 @@ import {
   getAnonTopicProgress,
   getOfflineTopic,
   getTopicReadingProgress,
+  pullTopicReadingProgressFromServer,
   recordAnonActivity,
   recordAnonMistake,
   recordTopicOpened,
@@ -186,6 +187,8 @@ export const TopicDetailPage: React.FC<Props> = ({
   const [resumedBanner, setResumedBanner] = useState<{ pct: number; tab: NoteReadingTab } | null>(null);
   const restoredTopicRef = useRef<number | null>(null);
   const restoringScrollRef = useRef(false);
+  const manualTabSelectedRef = useRef(false);
+  const [progressSyncSeq, setProgressSyncSeq] = useState(0);
 
   // Özellik 8: Çift Ekran / Bölünmüş Çalışma (Not + Kart/Sözlü yan yana)
   const [splitMode, setSplitMode] = useState(false);
@@ -276,6 +279,19 @@ export const TopicDetailPage: React.FC<Props> = ({
         apiFetch<{ ids: { topic: number[] } }>('/api/notes/bookmarks')
           .then((res) => setIsStarred(res.ids.topic.includes(canonicalId)))
           .catch(() => undefined);
+        pullTopicReadingProgressFromServer(canonicalId)
+          .then((synced) => {
+            if (!synced) return;
+            if (!manualTabSelectedRef.current && synced.lastTab) {
+              if (synced.lastTab === 'sozlu' && tRes.topic.term_kind !== 'staj') {
+                setTab('ozet');
+              } else {
+                setTab(synced.lastTab);
+              }
+            }
+            setProgressSyncSeq((s) => s + 1);
+          })
+          .catch(() => undefined);
       } else {
         const anonMap = getAnonTopicProgress();
         const idsToCheck = tRes.topic.sibling_topic_ids?.length
@@ -309,6 +325,7 @@ export const TopicDetailPage: React.FC<Props> = ({
   useEffect(() => {
     restoredTopicRef.current = null;
     restoringScrollRef.current = false;
+    manualTabSelectedRef.current = false;
     setResumedBanner(null);
     setRsvpSavedPct(null);
     loadAll().catch(() => undefined);
@@ -348,13 +365,12 @@ export const TopicDetailPage: React.FC<Props> = ({
     }
 
     const scrollEntry = saved.scrollByTab?.[tab];
-    if (!scrollEntry || scrollEntry.scrollY < 180) {
+    if (!scrollEntry || (scrollEntry.scrollY < 180 && scrollEntry.ratio < 0.03)) {
       setResumedBanner(null);
       restoringScrollRef.current = false;
       return;
     }
 
-    const targetY = scrollEntry.scrollY;
     const pct = Math.max(1, Math.min(99, Math.round(scrollEntry.ratio * 100)));
     setResumedBanner({ pct, tab });
     restoringScrollRef.current = true;
@@ -380,6 +396,11 @@ export const TopicDetailPage: React.FC<Props> = ({
 
     const applyScroll = () => {
       if (cancelled) return;
+      const scrollable = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      const targetY =
+        scrollEntry.ratio > 0 && scrollable > 0
+          ? Math.round(scrollEntry.ratio * scrollable)
+          : scrollEntry.scrollY;
       window.scrollTo({ top: targetY, behavior: 'auto' });
     };
 
@@ -404,7 +425,7 @@ export const TopicDetailPage: React.FC<Props> = ({
       window.removeEventListener('touchstart', cancelRestore);
       window.removeEventListener('pointerdown', cancelRestore);
     };
-  }, [topic?.id, tab]);
+  }, [topic?.id, tab, progressSyncSeq]);
 
   useEffect(() => {
     if (audioUploadHidden && tab === 'ses') {
@@ -927,7 +948,10 @@ export const TopicDetailPage: React.FC<Props> = ({
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => setTab(t.id)}
+                  onClick={() => {
+                    manualTabSelectedRef.current = true;
+                    setTab(t.id);
+                  }}
                   className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
                     tab === t.id
                       ? 'bg-clinic-teal text-white'

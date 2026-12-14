@@ -10,7 +10,11 @@ import {
   Volume2,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import type { NoteReadingTab } from '../storage';
+import {
+  getTopicReadingProgress,
+  saveTopicTtsProgress,
+  type NoteReadingTab,
+} from '../storage';
 
 export interface TtsSyncBlock {
   index: number;
@@ -122,6 +126,7 @@ export const TopicTtsPlayer: React.FC<Props> = ({
   const pollTimerRef = useRef<number | null>(null);
   const pendingSeekTimeRef = useRef<number | null>(null);
   const lastSeekSeqRef = useRef<number | null>(null);
+  const lastTtsSaveAtRef = useRef<number>(0);
   const onBlocksChangeRef = useRef(onBlocksChange);
   const onPlaybackChangeRef = useRef(onPlaybackChange);
   onBlocksChangeRef.current = onBlocksChange;
@@ -160,17 +165,29 @@ export const TopicTtsPlayer: React.FC<Props> = ({
     return res;
   };
 
-  // Konu veya sekme değişince oynatıcıyı sıfırla ve meta durumunu çek
+  // Konu veya sekme değişince oynatıcıyı sıfırla, kayıtlı TTS saniyesini yükle ve meta durumunu çek
   useEffect(() => {
     clearPoll();
     setErrorMsg('');
     setIsPlaying(false);
-    setCurrentTime(0);
     setDuration(0);
     setAutoPlayWhenReady(false);
-    pendingSeekTimeRef.current = null;
     lastSeekSeqRef.current = null;
+    lastTtsSaveAtRef.current = 0;
     onBlocksChangeRef.current?.([]);
+
+    const savedTts = getTopicReadingProgress(topicId).ttsByTab?.[section];
+    const resumeSec =
+      savedTts &&
+      savedTts.positionSec >= 2 &&
+      (savedTts.durationSec <= 0 || savedTts.positionSec < savedTts.durationSec - 1)
+        ? savedTts.positionSec
+        : 0;
+    setCurrentTime(resumeSec);
+    if (savedTts && savedTts.durationSec > 0) {
+      setDuration(savedTts.durationSec);
+    }
+    pendingSeekTimeRef.current = resumeSec > 0 ? resumeSec : null;
 
     if (audioRef.current) {
       audioRef.current.pause();
@@ -197,8 +214,38 @@ export const TopicTtsPlayer: React.FC<Props> = ({
     return () => {
       controller.abort();
       clearPoll();
+      const el = audioRef.current;
+      if (el && el.currentTime >= 2) {
+        const dur = Number.isFinite(el.duration) ? el.duration : meta?.durationSec || 0;
+        saveTopicTtsProgress(topicId, section, el.currentTime, dur, { topicTitle }, true);
+      }
     };
   }, [topicId, section, hasContent]);
+
+  // Sunucudan başka cihazın güncel TTS pozisyonu gelirse (çalma yoksa) güncelle
+  useEffect(() => {
+    const onSynced = () => {
+      const el = audioRef.current;
+      if (el && !el.paused) return;
+      const savedTts = getTopicReadingProgress(topicId).ttsByTab?.[section];
+      if (!savedTts) return;
+      const resumeSec =
+        savedTts.positionSec >= 2 &&
+        (savedTts.durationSec <= 0 || savedTts.positionSec < savedTts.durationSec - 1)
+          ? savedTts.positionSec
+          : 0;
+      setCurrentTime(resumeSec);
+      if (savedTts.durationSec > 0) setDuration(savedTts.durationSec);
+      if (el && el.readyState >= 1 && el.getAttribute('src')) {
+        el.currentTime = resumeSec;
+        pendingSeekTimeRef.current = null;
+      } else {
+        pendingSeekTimeRef.current = resumeSec > 0 ? resumeSec : null;
+      }
+    };
+    window.addEventListener('gelengi:reading-progress-synced', onSynced);
+    return () => window.removeEventListener('gelengi:reading-progress-synced', onSynced);
+  }, [topicId, section]);
 
   // Blok listesi değiştiğinde üst bileşene bildir
   useEffect(() => {
@@ -282,6 +329,9 @@ export const TopicTtsPlayer: React.FC<Props> = ({
       pendingSeekTimeRef.current = targetTime;
     }
 
+    const maxDur = Number.isFinite(audio.duration) ? audio.duration : duration || meta?.durationSec || 0;
+    saveTopicTtsProgress(topicId, section, targetTime, maxDur, { topicTitle });
+
     applyPlaybackRate(audio, playbackRate);
     if (audio.paused) {
       audio.play().catch(() => {
@@ -345,13 +395,16 @@ export const TopicTtsPlayer: React.FC<Props> = ({
     }
   };
 
-  const seekBy = (deltaSec: number) => {
+    const seekBy = (deltaSec: number) => {
     const audio = audioRef.current;
     if (!audio) return;
     const maxDur = Number.isFinite(audio.duration) ? audio.duration : duration;
     const next = Math.max(0, Math.min(maxDur || 0, audio.currentTime + deltaSec));
     audio.currentTime = next;
     setCurrentTime(next);
+    saveTopicTtsProgress(topicId, section, next, maxDur || meta?.durationSec || 0, {
+      topicTitle,
+    });
   };
 
   const handleSeekInput = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -360,6 +413,11 @@ export const TopicTtsPlayer: React.FC<Props> = ({
       audioRef.current.currentTime = val;
     }
     setCurrentTime(val);
+    const maxDur =
+      audioRef.current && Number.isFinite(audioRef.current.duration)
+        ? audioRef.current.duration
+        : duration || meta?.durationSec || 0;
+    saveTopicTtsProgress(topicId, section, val, maxDur, { topicTitle });
   };
 
   const isGenerating = meta?.status === 'generating' || starting;
@@ -387,10 +445,30 @@ export const TopicTtsPlayer: React.FC<Props> = ({
             setCurrentTime(target);
           }
         }}
-        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onTimeUpdate={(e) => {
+          const el = e.currentTarget;
+          setCurrentTime(el.currentTime);
+          const now = Date.now();
+          if (now - lastTtsSaveAtRef.current >= 3000) {
+            lastTtsSaveAtRef.current = now;
+            const dur = Number.isFinite(el.duration) ? el.duration : duration || meta?.durationSec || 0;
+            saveTopicTtsProgress(topicId, section, el.currentTime, dur, { topicTitle });
+          }
+        }}
         onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
-        onEnded={() => setIsPlaying(false)}
+        onPause={(e) => {
+          setIsPlaying(false);
+          const el = e.currentTarget;
+          const dur = Number.isFinite(el.duration) ? el.duration : duration || meta?.durationSec || 0;
+          saveTopicTtsProgress(topicId, section, el.currentTime, dur, { topicTitle }, true);
+        }}
+        onEnded={(e) => {
+          setIsPlaying(false);
+          setCurrentTime(0);
+          const el = e.currentTarget;
+          const dur = Number.isFinite(el.duration) ? el.duration : duration || meta?.durationSec || 0;
+          saveTopicTtsProgress(topicId, section, 0, dur, { topicTitle }, true);
+        }}
         onError={() => {
           setIsPlaying(false);
           setErrorMsg('Ses dosyası yüklenirken hata oluştu.');

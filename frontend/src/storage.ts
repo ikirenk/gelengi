@@ -1,3 +1,4 @@
+import { apiFetch, getStoredToken } from './api';
 import type { TopicDetail, TopicStatus, User } from './types';
 
 const ANON_PROGRESS_KEY = 'gelengi_anon_topic_progress';
@@ -361,6 +362,12 @@ export interface TopicRsvpEntry {
   updatedAt: number;
 }
 
+export interface TopicTtsEntry {
+  positionSec: number;
+  durationSec: number;
+  updatedAt: number;
+}
+
 export interface TopicReadingProgress {
   topicTitle?: string;
   courseName?: string;
@@ -368,6 +375,7 @@ export interface TopicReadingProgress {
   lastTab?: NoteReadingTab;
   scrollByTab?: Partial<Record<NoteReadingTab, TopicScrollEntry>>;
   rsvpByTab?: Partial<Record<NoteReadingTab, TopicRsvpEntry>>;
+  ttsByTab?: Partial<Record<NoteReadingTab, TopicTtsEntry>>;
 }
 
 export interface LastStudiedTopic {
@@ -377,6 +385,8 @@ export interface LastStudiedTopic {
   lastTab: NoteReadingTab;
   scrollPct: number | null;
   rsvpPct: number | null;
+  ttsPct?: number | null;
+  ttsPositionSec?: number | null;
   updatedAt: number;
 }
 
@@ -410,7 +420,196 @@ function getLatestEntryTimestamp(entry: TopicReadingProgress): number {
   for (const v of Object.values(entry.rsvpByTab || {})) {
     if (v && v.updatedAt > latest) latest = v.updatedAt;
   }
+  for (const v of Object.values(entry.ttsByTab || {})) {
+    if (v && v.updatedAt > latest) latest = v.updatedAt;
+  }
   return latest;
+}
+
+const NOTE_TABS: readonly NoteReadingTab[] = ['ozet', 'super', 'sozlu'];
+const pushTimers = new Map<number, number>();
+
+function mergeTabMap<T extends { updatedAt: number }>(
+  a?: Partial<Record<NoteReadingTab, T>>,
+  b?: Partial<Record<NoteReadingTab, T>>
+): Partial<Record<NoteReadingTab, T>> | undefined {
+  const out: Partial<Record<NoteReadingTab, T>> = {};
+  let hasAny = false;
+  for (const t of NOTE_TABS) {
+    const va = a?.[t];
+    const vb = b?.[t];
+    if (va && vb) {
+      out[t] = vb.updatedAt >= va.updatedAt ? vb : va;
+      hasAny = true;
+    } else if (va || vb) {
+      out[t] = (va || vb)!;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function mergeReadingEntry(
+  local: TopicReadingProgress,
+  remote: TopicReadingProgress
+): TopicReadingProgress {
+  const localTs = getLatestEntryTimestamp(local);
+  const remoteTs = getLatestEntryTimestamp(remote);
+  const lastTab =
+    remoteTs >= localTs
+      ? remote.lastTab ?? local.lastTab
+      : local.lastTab ?? remote.lastTab;
+  const lastOpenedAt = Math.max(local.lastOpenedAt || 0, remote.lastOpenedAt || 0);
+
+  return {
+    topicTitle: remote.topicTitle || local.topicTitle,
+    courseName: remote.courseName ?? local.courseName,
+    ...(lastTab ? { lastTab } : {}),
+    ...(lastOpenedAt > 0 ? { lastOpenedAt } : {}),
+    ...(mergeTabMap(local.scrollByTab, remote.scrollByTab)
+      ? { scrollByTab: mergeTabMap(local.scrollByTab, remote.scrollByTab) }
+      : {}),
+    ...(mergeTabMap(local.rsvpByTab, remote.rsvpByTab)
+      ? { rsvpByTab: mergeTabMap(local.rsvpByTab, remote.rsvpByTab) }
+      : {}),
+    ...(mergeTabMap(local.ttsByTab, remote.ttsByTab)
+      ? { ttsByTab: mergeTabMap(local.ttsByTab, remote.ttsByTab) }
+      : {}),
+  };
+}
+
+function dispatchReadingSynced(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('gelengi:reading-progress-synced'));
+  }
+}
+
+async function pushTopicReadingProgressNow(topicId: number): Promise<void> {
+  const token = getStoredToken();
+  if (!token) return;
+  const entry = getTopicReadingProgress(topicId);
+  if (!getLatestEntryTimestamp(entry)) return;
+
+  const payload = {
+    ...(entry.lastTab ? { lastTab: entry.lastTab } : {}),
+    ...(entry.lastOpenedAt ? { lastOpenedAt: entry.lastOpenedAt } : {}),
+    ...(entry.scrollByTab ? { scrollByTab: entry.scrollByTab } : {}),
+    ...(entry.rsvpByTab ? { rsvpByTab: entry.rsvpByTab } : {}),
+    ...(entry.ttsByTab ? { ttsByTab: entry.ttsByTab } : {}),
+  };
+
+  try {
+    const res = await fetch(`/api/notes/topics/${topicId}/reading-progress`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      credentials: 'include',
+      keepalive: true,
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as { progress?: TopicReadingProgress };
+    if (data.progress) {
+      const map = loadReadingProgressMap();
+      const key = String(topicId);
+      map[key] = mergeReadingEntry(map[key] || {}, data.progress);
+      persistReadingProgressMap(map);
+    }
+  } catch {
+    // Ağ çevrimdışıysa yerel kopya korunur
+  }
+}
+
+export function scheduleReadingProgressPush(topicId: number, immediate = false): void {
+  if (!getStoredToken() || !Number.isInteger(topicId) || topicId <= 0) return;
+  const prevTimer = pushTimers.get(topicId);
+  if (prevTimer !== undefined) {
+    window.clearTimeout(prevTimer);
+    pushTimers.delete(topicId);
+  }
+  if (immediate) {
+    void pushTopicReadingProgressNow(topicId);
+    return;
+  }
+  const timer = window.setTimeout(() => {
+    pushTimers.delete(topicId);
+    void pushTopicReadingProgressNow(topicId);
+  }, 1500);
+  pushTimers.set(topicId, timer);
+}
+
+export interface RemoteReadingProgressItem {
+  topic_id: number;
+  topic_title?: string;
+  course_name?: string;
+  last_tab?: NoteReadingTab;
+  progress: TopicReadingProgress;
+  updated_at_ms: number;
+}
+
+export function mergeRemoteReadingProgress(items: RemoteReadingProgressItem[]): void {
+  if (!Array.isArray(items) || items.length === 0) return;
+  const map = loadReadingProgressMap();
+  for (const item of items) {
+    if (!item || !Number.isInteger(item.topic_id) || item.topic_id <= 0) continue;
+    const key = String(item.topic_id);
+    const remoteEntry: TopicReadingProgress = {
+      ...(item.progress || {}),
+      topicTitle: item.topic_title || item.progress?.topicTitle,
+      courseName: item.course_name ?? item.progress?.courseName,
+      lastTab: item.progress?.lastTab || item.last_tab,
+    };
+    map[key] = mergeReadingEntry(map[key] || {}, remoteEntry);
+  }
+  persistReadingProgressMap(map);
+  dispatchReadingSynced();
+}
+
+export async function pullAllReadingProgressFromServer(): Promise<void> {
+  if (!getStoredToken()) return;
+  try {
+    const res = await apiFetch<{ items: RemoteReadingProgressItem[] }>('/api/notes/reading-progress');
+    if (Array.isArray(res.items)) {
+      mergeRemoteReadingProgress(res.items);
+    }
+  } catch {
+    // Çevrimdışı veya yetkisiz durumda sessizce geç
+  }
+}
+
+export async function pullTopicReadingProgressFromServer(
+  topicId: number
+): Promise<TopicReadingProgress | null> {
+  if (!getStoredToken() || !Number.isInteger(topicId) || topicId <= 0) return null;
+  try {
+    const res = await apiFetch<{ progress: TopicReadingProgress | null; updated_at_ms: number }>(
+      `/api/notes/topics/${topicId}/reading-progress`
+    );
+    const map = loadReadingProgressMap();
+    const key = String(topicId);
+    const localEntry = map[key] || {};
+    const localTs = getLatestEntryTimestamp(localEntry);
+
+    if (res.progress) {
+      const merged = mergeReadingEntry(localEntry, res.progress);
+      map[key] = merged;
+      persistReadingProgressMap(map);
+      dispatchReadingSynced();
+      if (localTs > (res.updated_at_ms || 0)) {
+        scheduleReadingProgressPush(topicId, false);
+      }
+      return merged;
+    }
+
+    if (localTs > 0) {
+      scheduleReadingProgressPush(topicId, false);
+    }
+    return localTs > 0 ? localEntry : null;
+  } catch {
+    return null;
+  }
 }
 
 function persistReadingProgressMap(map: Record<string, TopicReadingProgress>): void {
@@ -452,6 +651,7 @@ export function recordTopicOpened(
     lastOpenedAt: Date.now(),
   };
   persistReadingProgressMap(map);
+  scheduleReadingProgressPush(topicId);
 }
 
 export function saveTopicScrollProgress(
@@ -481,6 +681,7 @@ export function saveTopicScrollProgress(
     },
   };
   persistReadingProgressMap(map);
+  scheduleReadingProgressPush(topicId);
 }
 
 export function clearTopicScrollProgress(topicId: number, tab: NoteReadingTab): void {
@@ -488,13 +689,20 @@ export function clearTopicScrollProgress(topicId: number, tab: NoteReadingTab): 
   const key = String(topicId);
   const current = map[key];
   if (!current?.scrollByTab?.[tab]) return;
-  const nextScrollByTab = { ...current.scrollByTab };
-  delete nextScrollByTab[tab];
   map[key] = {
     ...current,
-    scrollByTab: nextScrollByTab,
+    lastTab: tab,
+    scrollByTab: {
+      ...(current.scrollByTab || {}),
+      [tab]: {
+        scrollY: 0,
+        ratio: 0,
+        updatedAt: Date.now(),
+      },
+    },
   };
   persistReadingProgressMap(map);
+  scheduleReadingProgressPush(topicId, true);
 }
 
 export function saveTopicRsvpProgress(
@@ -524,6 +732,38 @@ export function saveTopicRsvpProgress(
     },
   };
   persistReadingProgressMap(map);
+  scheduleReadingProgressPush(topicId);
+}
+
+export function saveTopicTtsProgress(
+  topicId: number,
+  tab: NoteReadingTab,
+  positionSec: number,
+  durationSec: number,
+  meta?: { topicTitle?: string; courseName?: string },
+  immediate = false
+): void {
+  const map = loadReadingProgressMap();
+  const key = String(topicId);
+  const current = map[key] || {};
+  const safePos = Math.max(0, Number.isFinite(positionSec) ? Number(positionSec.toFixed(2)) : 0);
+  const safeDur = Math.max(0, Number.isFinite(durationSec) ? Number(durationSec.toFixed(2)) : 0);
+  map[key] = {
+    ...current,
+    topicTitle: meta?.topicTitle || current.topicTitle,
+    courseName: meta?.courseName ?? current.courseName,
+    lastTab: tab,
+    ttsByTab: {
+      ...(current.ttsByTab || {}),
+      [tab]: {
+        positionSec: safePos,
+        durationSec: safeDur,
+        updatedAt: Date.now(),
+      },
+    },
+  };
+  persistReadingProgressMap(map);
+  scheduleReadingProgressPush(topicId, immediate);
 }
 
 export function getLastStudiedTopic(): LastStudiedTopic | null {
@@ -548,7 +788,7 @@ export function getLastStudiedTopic(): LastStudiedTopic | null {
   const lastTab: NoteReadingTab = bestEntry.lastTab || 'ozet';
   const scrollEntry = bestEntry.scrollByTab?.[lastTab];
   const scrollPct =
-    scrollEntry && scrollEntry.scrollY >= 180
+    scrollEntry && (scrollEntry.scrollY >= 180 || scrollEntry.ratio >= 0.03)
       ? Math.max(1, Math.min(99, Math.round(scrollEntry.ratio * 100)))
       : null;
 
@@ -558,6 +798,14 @@ export function getLastStudiedTopic(): LastStudiedTopic | null {
       ? Math.max(1, Math.min(100, Math.round((rsvpEntry.wordIndex / (rsvpEntry.totalWords - 1)) * 100)))
       : null;
 
+  const ttsEntry = bestEntry.ttsByTab?.[lastTab];
+  const ttsPositionSec =
+    ttsEntry && ttsEntry.positionSec >= 2 ? Math.round(ttsEntry.positionSec) : null;
+  const ttsPct =
+    ttsEntry && ttsEntry.positionSec >= 2 && ttsEntry.durationSec > 0
+      ? Math.max(1, Math.min(100, Math.round((ttsEntry.positionSec / ttsEntry.durationSec) * 100)))
+      : null;
+
   return {
     topicId: bestId,
     topicTitle: bestEntry.topicTitle || `Konu #${bestId}`,
@@ -565,6 +813,8 @@ export function getLastStudiedTopic(): LastStudiedTopic | null {
     lastTab,
     scrollPct,
     rsvpPct,
+    ttsPct,
+    ttsPositionSec,
     updatedAt: bestTs,
   };
 }

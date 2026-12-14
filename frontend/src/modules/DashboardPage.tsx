@@ -358,9 +358,11 @@ export const DashboardPage: React.FC<Props> = ({
     const refreshLastStudied = () => setLastStudied(getLastStudiedTopic());
     refreshLastStudied();
     window.addEventListener('gelengi:topic-updated', refreshLastStudied);
+    window.addEventListener('gelengi:reading-progress-synced', refreshLastStudied);
     window.addEventListener('focus', refreshLastStudied);
     return () => {
       window.removeEventListener('gelengi:topic-updated', refreshLastStudied);
+      window.removeEventListener('gelengi:reading-progress-synced', refreshLastStudied);
       window.removeEventListener('focus', refreshLastStudied);
     };
   }, [activeTerm?.id, user?.id]);
@@ -709,9 +711,9 @@ export const DashboardPage: React.FC<Props> = ({
                 <span className="truncate max-w-[200px] sm:max-w-[260px]">
                   Kaldığın Yer: {lastStudied.topicTitle}
                 </span>
-                {(lastStudied.rsvpPct || lastStudied.scrollPct) && (
+                {(lastStudied.rsvpPct || lastStudied.scrollPct || lastStudied.ttsPct) && (
                   <span className="shrink-0 rounded-md bg-white/80 px-1.5 py-0.5 text-[11px] font-bold text-clinic-teal dark:bg-stone-900 dark:text-emerald-300">
-                    %{lastStudied.rsvpPct || lastStudied.scrollPct}
+                    %{lastStudied.rsvpPct || lastStudied.scrollPct || lastStudied.ttsPct}
                   </span>
                 )}
               </button>

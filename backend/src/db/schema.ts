@@ -323,9 +323,19 @@ CREATE TABLE IF NOT EXISTS content_reports (
   resolved_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS user_reading_progress (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+  last_tab TEXT NOT NULL DEFAULT 'ozet' CHECK (last_tab IN ('ozet', 'super', 'sozlu')),
+  progress_json TEXT NOT NULL DEFAULT '{}',
+  updated_at_ms INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, topic_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp);
 CREATE INDEX IF NOT EXISTS idx_flashcards_deck ON flashcards(deck_id);
 CREATE INDEX IF NOT EXISTS idx_topics_course ON topics(course_id);
 CREATE INDEX IF NOT EXISTS idx_change_requests_status ON change_requests(status, term_id);
 CREATE INDEX IF NOT EXISTS idx_content_reports_status ON content_reports(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_reading_progress_user_updated ON user_reading_progress(user_id, updated_at_ms DESC);
 `;
