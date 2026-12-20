@@ -3,11 +3,22 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --stone-700: 68 64 60;
+    --stone-800: 41 37 36;
+    --stone-900: 28 25 23;
+    --stone-950: 12 10 9;
+  }
   html {
     background-color: #faf8f4;
   }
   html.dark {
-    background-color: #141312;
+    background-color: #000000;
+    color-scheme: dark;
+    --stone-700: 42 42 42;
+    --stone-800: 24 24 24;
+    --stone-900: 10 10 10;
+    --stone-950: 0 0 0;
   }
   body {
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';

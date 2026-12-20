@@ -19,9 +19,11 @@ import { CsvImportPanel } from '../components/CsvImportPanel';
 import {
   canUserModerateTerm,
   getAnonTopicProgress,
+  getLastStudiedTopic,
   getQrReminderPrefs,
   saveQrReminderPrefs,
   setAnonTopicProgress,
+  type LastStudiedTopic,
 } from '../storage';
 import type { Course, Term, TopicListItem, TopicStatus, User } from '../types';
 
@@ -59,6 +61,7 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
   const [courses, setCourses] = useState<Course[]>([]);
   const [topics, setTopics] = useState<TopicListItem[]>([]);
   const [anonProgress, setAnonProgress] = useState<Record<number, TopicStatus>>(() => getAnonTopicProgress());
+  const [lastStudied, setLastStudied] = useState<LastStudiedTopic | null>(() => getLastStudiedTopic());
   const [courseFilter, setCourseFilter] = useState<number | 'all'>('all');
   const [qrPrefs, setQrPrefs] = useState(() => getQrReminderPrefs());
   const [showCsvImport, setShowCsvImport] = useState(false);
@@ -115,6 +118,17 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
     window.addEventListener('gelengi:topic-updated', onTopicUpdated);
     return () => window.removeEventListener('gelengi:topic-updated', onTopicUpdated);
   }, [activeTerm?.id, user, searchQuery]);
+
+  useEffect(() => {
+    const refreshLastStudied = () => setLastStudied(getLastStudiedTopic());
+    refreshLastStudied();
+    window.addEventListener('gelengi:reading-progress-synced', refreshLastStudied);
+    window.addEventListener('gelengi:topic-updated', refreshLastStudied);
+    return () => {
+      window.removeEventListener('gelengi:reading-progress-synced', refreshLastStudied);
+      window.removeEventListener('gelengi:topic-updated', refreshLastStudied);
+    };
+  }, [activeTerm?.id, user?.id]);
 
   const effectiveTopics = useMemo(() => {
     const statusRank: Record<TopicStatus, number> = {
@@ -557,6 +571,12 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
               {items.map((t) => {
                 const course = courseMap.get(t.course_id);
                 const slotCount = slotCountMap.get(slotKeyOf(t)) || 0;
+                const isLastStudied = Boolean(
+                  lastStudied &&
+                    (t.id === lastStudied.topicId ||
+                      t.canonical_topic_id === lastStudied.topicId ||
+                      t.sibling_topic_ids?.includes(lastStudied.topicId))
+                );
                 return (
                   <div
                     key={t.id}
@@ -605,6 +625,11 @@ export const SyllabusPage: React.FC<Props> = ({ user, activeTerm, onOpenTopic })
                         {t.is_high_yield === 1 && (
                           <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
                             <Flame className="h-3 w-3" /> High-Yield
+                          </span>
+                        )}
+                        {isLastStudied && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-100 px-1.5 py-0.5 font-semibold text-clinic-teal dark:bg-emerald-950/60 dark:text-emerald-300">
+                            Son Ders
                           </span>
                         )}
                       </div>

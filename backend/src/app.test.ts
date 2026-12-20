@@ -1558,4 +1558,144 @@ describe('Gelengi API entegrasyon testleri', () => {
     expect(hit.last_tab).toBe('super');
     expect(hit.progress.ttsByTab.super.positionSec).toBe(75.5);
   });
+
+  it('cihazlar arası son ders senkronizasyonu saat farkına rağmen en son açılan konuyu öne taşır', async () => {
+    const topics = db
+      .prepare(
+        `
+        SELECT t.id, c.term_id
+        FROM topics t
+        JOIN courses c ON c.id = t.course_id
+        ORDER BY t.id ASC
+        LIMIT 2
+      `
+      )
+      .all() as Array<{ id: number; term_id: number }>;
+    expect(topics.length).toBeGreaterThanOrEqual(2);
+
+    const token = await loginAs('demo_ogrenci');
+
+    // Cihaz A (saati ileri kalmış gibi davranan) 1. konuyu açar
+    const firstPut = await request(app)
+      .put(`/api/notes/topics/${topics[0].id}/reading-progress`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        lastTab: 'ozet',
+        lastOpenedAt: Date.now() + 300_000,
+      });
+    expect(firstPut.status).toBe(200);
+    const firstServerTs = firstPut.body.updated_at_ms as number;
+
+    // Cihaz B (saati geri kalmış gibi davranan) daha sonra 2. konuyu açar
+    const secondPut = await request(app)
+      .put(`/api/notes/topics/${topics[1].id}/reading-progress`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        lastTab: 'super',
+        lastOpenedAt: Date.now() - 300_000,
+      });
+    expect(secondPut.status).toBe(200);
+    const secondServerTs = secondPut.body.updated_at_ms as number;
+    expect(secondServerTs).toBeGreaterThanOrEqual(firstServerTs);
+
+    const listRes = await request(app)
+      .get('/api/notes/reading-progress')
+      .set('Authorization', `Bearer ${token}`);
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.items[0].topic_id).toBe(topics[1].id);
+    expect(listRes.body.items[0].term_id).toBe(topics[1].term_id);
+    expect(listRes.body.last_studied).toBeTruthy();
+    expect(listRes.body.last_studied.topic_id).toBe(topics[1].id);
+    expect(listRes.body.last_studied.term_id).toBe(topics[1].term_id);
+  });
+
+  it('TTS arkaplan zamanlayıcısı önbellek tamamlandığında tekrarlı tam tarama yapmaz ve güncellemede yeniden algılar', async () => {
+    const miniDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelengi-tts-bg-'));
+    const miniDb = new Database(path.join(miniDir, 'mini.sqlite'));
+    miniDb.exec(`
+      CREATE TABLE terms (id INTEGER PRIMARY KEY, kind TEXT NOT NULL);
+      CREATE TABLE courses (id INTEGER PRIMARY KEY, term_id INTEGER NOT NULL);
+      CREATE TABLE topics (
+        id INTEGER PRIMARY KEY,
+        course_id INTEGER NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        super_summary TEXT NOT NULL DEFAULT '',
+        oral_summary TEXT NOT NULL DEFAULT '',
+        oral_super_summary TEXT NOT NULL DEFAULT '',
+        high_yield_traps TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO terms (id, kind) VALUES (1, 'donem');
+      INSERT INTO courses (id, term_id) VALUES (1, 1);
+      INSERT INTO topics (id, course_id, summary, super_summary, updated_at)
+      VALUES (1, 1, 'İlk test özet metni.', 'İlk süper özet metni.', '2026-01-01 00:00:00');
+    `);
+
+    const service = new TtsService({
+      port: 0,
+      dataDir: miniDir,
+      dbPath: path.join(miniDir, 'mini.sqlite'),
+      audioDir: path.join(miniDir, 'audio'),
+      sessionSecret: 'test-secret-only-123456',
+      logRetentionDays: 30,
+      seedDemoData: false,
+      transcriptionProvider: 'mock',
+      openAiApiKey: '',
+      localWhisperUrl: '',
+      corsOrigin: '*',
+      nodeEnv: 'test',
+      ttsCacheDir: path.join(miniDir, 'tts-cache'),
+      ttsModelDir: path.join(miniDir, 'tts-models'),
+      ttsEngine: 'mock',
+      ttsAudioFormat: 'wav',
+      ttsNumThreads: 1,
+      ttsSpeakerId: 0,
+      ttsWorkerIdleMs: 60_000,
+      ttsBgEnabled: true,
+      ttsBgCpuThreshold: 100,
+      ttsBgIntervalMs: 15_000,
+    });
+
+    try {
+      const waitIdle = async () => {
+        for (let i = 0; i < 60; i++) {
+          const st = service.getBackgroundStatus();
+          if (!st.activePriority && st.bgQueueLength === 0 && st.highQueueLength === 0) return;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+
+      // İlk iki bölüm sırayla kuyruğa alınmalı
+      const outcomes: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        await waitIdle();
+        const res = await service.tickBackgroundSchedulerNow(miniDb);
+        outcomes.push(res);
+        if (res === 'idle_cached') break;
+      }
+      expect(outcomes).toContain('enqueued');
+      expect(outcomes[outcomes.length - 1]).toBe('idle_cached');
+      expect(service.getBackgroundStatus().allCached).toBe(true);
+
+      const scanCountAfterWarm = service.getBackgroundScanCount();
+      // Tekrarlı tickler hiçbir ek markdown normalizasyon/taraması yapmamalı
+      const idle1 = await service.tickBackgroundSchedulerNow(miniDb);
+      const idle2 = await service.tickBackgroundSchedulerNow(miniDb);
+      expect(idle1).toBe('idle_cached');
+      expect(idle2).toBe('idle_cached');
+      expect(service.getBackgroundScanCount()).toBe(scanCountAfterWarm);
+
+      // Konu güncellendiğinde yeni sürüm algılanıp tekrar kuyruğa alınmalı
+      miniDb
+        .prepare("UPDATE topics SET summary = ?, updated_at = '2026-01-02 00:00:00' WHERE id = 1")
+        .run('Güncellenmiş yeni test özet metni.');
+      const afterEdit = await service.tickBackgroundSchedulerNow(miniDb);
+      expect(afterEdit).toBe('enqueued');
+      expect(service.getBackgroundScanCount()).toBeGreaterThan(scanCountAfterWarm);
+    } finally {
+      service.dispose();
+      miniDb.close();
+      fs.rmSync(miniDir, { recursive: true, force: true });
+    }
+  });
 });

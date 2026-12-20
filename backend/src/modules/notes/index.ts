@@ -1260,6 +1260,7 @@ export function createNotesRouter({ db, config }: ModuleContext): Router {
         `
         SELECT
           rp.topic_id,
+          c.term_id AS term_id,
           t.title AS topic_title,
           c.name AS course_name,
           rp.last_tab,
@@ -1275,6 +1276,7 @@ export function createNotesRouter({ db, config }: ModuleContext): Router {
       )
       .all(req.user!.id) as Array<{
       topic_id: number;
+      term_id: number;
       topic_title: string;
       course_name: string;
       last_tab: NoteReadingTab;
@@ -1291,6 +1293,7 @@ export function createNotesRouter({ db, config }: ModuleContext): Router {
       }
       return {
         topic_id: row.topic_id,
+        term_id: row.term_id,
         topic_title: row.topic_title,
         course_name: row.course_name,
         last_tab: row.last_tab,
@@ -1299,7 +1302,7 @@ export function createNotesRouter({ db, config }: ModuleContext): Router {
       };
     });
 
-    res.json({ items });
+    res.json({ items, last_studied: items[0] || null });
   });
 
   router.get('/topics/:id/reading-progress', requireAuth, (req, res) => {
@@ -1369,7 +1372,16 @@ export function createNotesRouter({ db, config }: ModuleContext): Router {
 
     const merged = mergeReadingProgress(existingProgress, parsed.data);
     const effectiveLastTab: NoteReadingTab = merged.lastTab || 'ozet';
-    const updatedAtMs = Math.max(latestTimestampOf(merged), existingRow?.updated_at_ms || 0, Date.now());
+    const existingTs = latestTimestampOf(existingProgress);
+    const incomingTs = latestTimestampOf(parsed.data);
+    const hasNewerActivity =
+      !existingRow ||
+      (parsed.data.lastOpenedAt || 0) > (existingProgress.lastOpenedAt || 0) ||
+      incomingTs >= existingTs;
+    const serverNow = Date.now();
+    const updatedAtMs = hasNewerActivity
+      ? Math.max(serverNow, (existingRow?.updated_at_ms || 0) + 1)
+      : existingRow?.updated_at_ms || serverNow;
 
     db.prepare(
       `

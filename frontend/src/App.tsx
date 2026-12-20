@@ -33,9 +33,12 @@ import {
   type BeforeInstallPromptEvent,
 } from './components/WelcomeModal';
 import {
+  clearReadingProgressCache,
+  flushPendingReadingProgressPushes,
   getAnonSelectedTermId,
   pullAllReadingProgressFromServer,
   setAnonSelectedTermId,
+  setReadingSyncUserId,
 } from './storage';
 import { DashboardPage, type NavTab } from './modules/DashboardPage';
 import { SyllabusPage } from './modules/SyllabusPage';
@@ -87,7 +90,7 @@ export function App() {
     localStorage.setItem('gelengi_theme', dark ? 'dark' : 'light');
     const metaTheme = document.getElementById('meta-theme-color');
     if (metaTheme) {
-      metaTheme.setAttribute('content', dark ? '#1c1917' : '#ffffff');
+      metaTheme.setAttribute('content', dark ? '#000000' : '#ffffff');
     }
   }, [dark]);
 
@@ -156,10 +159,10 @@ export function App() {
       checkRegistrationStatus(),
       apiFetch<{ user: User | null; token?: string }>('/api/auth/me')
         .then((res) => {
-          setUser(res.user);
           if (res.user && res.token) {
             setStoredToken(res.token);
           }
+          setUser(res.user);
           return res.user;
         })
         .catch(() => null),
@@ -173,15 +176,23 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    setReadingSyncUserId(user?.id ?? null);
     if (!user?.id) return;
-    pullAllReadingProgressFromServer().catch(() => undefined);
+    pullAllReadingProgressFromServer(true).catch(() => undefined);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         pullAllReadingProgressFromServer().catch(() => undefined);
       }
     };
+    const onFocus = () => {
+      pullAllReadingProgressFromServer().catch(() => undefined);
+    };
     document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+    };
   }, [user?.id]);
 
   useEffect(() => {
@@ -237,6 +248,8 @@ export function App() {
 
   const logout = async () => {
     await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
+    setReadingSyncUserId(null);
+    clearReadingProgressCache();
     setStoredToken(null);
     setUser(null);
     returnScrollYRef.current = null;
@@ -288,6 +301,7 @@ export function App() {
   };
 
   const closeTopic = () => {
+    flushPendingReadingProgressPushes();
     setActiveTopicId(null);
     window.dispatchEvent(new Event('gelengi:topic-updated'));
   };
@@ -596,7 +610,7 @@ export function App() {
   return (
     <div className="min-h-[100dvh] bg-clinic-bg text-stone-900 dark:bg-clinic-darkBg dark:text-stone-100">
       {/* Üst Çubuk */}
-      <header className="safe-top sticky top-0 z-30 border-b border-stone-200 bg-white/95 backdrop-blur dark:border-stone-800 dark:bg-clinic-darkSurface/95">
+      <header className="safe-top sticky top-0 z-30 border-b border-stone-200 bg-white/95 backdrop-blur dark:border-stone-800 dark:bg-black/95">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-2.5">
           <button
             type="button"
@@ -798,7 +812,7 @@ export function App() {
       </div>
 
       {/* Mobil Alt Navigasyon */}
-      <nav className="safe-bottom fixed inset-x-0 bottom-0 z-30 flex overflow-x-auto border-t border-stone-200 bg-white px-2 py-1.5 lg:hidden dark:border-stone-800 dark:bg-clinic-darkSurface">
+      <nav className="safe-bottom fixed inset-x-0 bottom-0 z-30 flex overflow-x-auto border-t border-stone-200 bg-white px-2 py-1.5 lg:hidden dark:border-stone-800 dark:bg-black">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
@@ -837,6 +851,8 @@ export function App() {
         onSelectTerm={handleSelectTerm}
         onOpenAuth={() => setAuthOpen(true)}
         onAccountDeleted={() => {
+          setReadingSyncUserId(null);
+          clearReadingProgressCache();
           setStoredToken(null);
           setUser(null);
           returnScrollYRef.current = null;

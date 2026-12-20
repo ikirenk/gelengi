@@ -10,8 +10,14 @@ export default {
           surface: '#FFFFFF',
           teal: '#0F6B5E',
           amber: '#C87D32',
-          darkBg: '#141615',
-          darkSurface: '#1D211F',
+          darkBg: '#000000',
+          darkSurface: '#060606',
+        },
+        stone: {
+          700: 'rgb(var(--stone-700) / <alpha-value>)',
+          800: 'rgb(var(--stone-800) / <alpha-value>)',
+          900: 'rgb(var(--stone-900) / <alpha-value>)',
+          950: 'rgb(var(--stone-950) / <alpha-value>)',
         },
       },
       fontFamily: {

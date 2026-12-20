@@ -37,6 +37,7 @@ import {
   getAnonTopicProgress,
   getLastStudiedTopic,
   getOfflinePack,
+  pullAllReadingProgressFromServer,
   saveOfflinePack,
   type LastStudiedTopic,
   type OfflinePack,
@@ -357,13 +358,22 @@ export const DashboardPage: React.FC<Props> = ({
   useEffect(() => {
     const refreshLastStudied = () => setLastStudied(getLastStudiedTopic());
     refreshLastStudied();
+    if (user?.id) {
+      pullAllReadingProgressFromServer().catch(() => undefined);
+    }
+    const onFocus = () => {
+      if (user?.id) {
+        pullAllReadingProgressFromServer().catch(() => undefined);
+      }
+      refreshLastStudied();
+    };
     window.addEventListener('gelengi:topic-updated', refreshLastStudied);
     window.addEventListener('gelengi:reading-progress-synced', refreshLastStudied);
-    window.addEventListener('focus', refreshLastStudied);
+    window.addEventListener('focus', onFocus);
     return () => {
       window.removeEventListener('gelengi:topic-updated', refreshLastStudied);
       window.removeEventListener('gelengi:reading-progress-synced', refreshLastStudied);
-      window.removeEventListener('focus', refreshLastStudied);
+      window.removeEventListener('focus', onFocus);
     };
   }, [activeTerm?.id, user?.id]);
 

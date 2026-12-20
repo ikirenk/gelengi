@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import type { ModuleContext } from '../../types.js';
-import { splitMarkdownIntoBlocks } from './textNormalizer.js';
+import { splitMarkdownIntoBlocks, type TtsMarkdownBlock } from './textNormalizer.js';
 import {
   extractTopicSectionMarkdown,
   TtsService,
@@ -13,6 +13,7 @@ import {
 interface TopicRow {
   id: number;
   title: string;
+  updated_at: string;
   summary: string;
   super_summary: string;
   oral_summary: string;
@@ -20,6 +21,14 @@ interface TopicRow {
   high_yield_traps: string;
   term_kind: 'donem' | 'staj';
 }
+
+interface CachedSectionInfo {
+  blocks: TtsMarkdownBlock[];
+  normalized: string;
+  totalChunks: number;
+}
+
+const MAX_SECTION_CACHE_ENTRIES = 300;
 
 const VALID_SECTIONS = new Set<TtsNoteSection>(['ozet', 'super', 'sozlu']);
 const SAFE_CACHE_FILENAME_RE = /^[a-f0-9]{16,64}\.(ogg|mp3|m4a|wav)$/;
@@ -45,6 +54,7 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
   const router = Router();
   const ttsService = new TtsService(config);
   ttsService.startBackgroundScheduler(db);
+  const sectionCache = new Map<string, CachedSectionInfo>();
 
   const loadTopicSection = (topicIdRaw: string, sectionRaw: string) => {
     const topicId = Number(topicIdRaw);
@@ -59,7 +69,7 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
     const topic = db
       .prepare(
         `
-        SELECT t.id, t.title, t.summary, t.super_summary, t.oral_summary, t.oral_super_summary, t.high_yield_traps, tm.kind AS term_kind
+        SELECT t.id, t.title, t.updated_at, t.summary, t.super_summary, t.oral_summary, t.oral_super_summary, t.high_yield_traps, tm.kind AS term_kind
         FROM topics t
         JOIN courses c ON c.id = t.course_id
         JOIN terms tm ON tm.id = c.term_id
@@ -72,10 +82,22 @@ export function createTtsRouter({ db, config }: ModuleContext): Router {
       return { ok: false, errorStatus: 404, error: 'Konu bulunamadı.' } as const;
     }
 
+    const cacheKey = `${topic.id}:${section}:${topic.updated_at}`;
+    const cached = sectionCache.get(cacheKey);
+    if (cached) {
+      return { ok: true, topic, section, ...cached } as const;
+    }
+
     const rawMarkdown = extractTopicSectionMarkdown(topic, section);
     const blocks = splitMarkdownIntoBlocks(rawMarkdown);
     const normalized = blocks.map((b) => b.normalized).join('\n');
     const totalChunks = blocks.reduce((acc, b) => acc + b.chunks.length, 0);
+
+    if (sectionCache.size >= MAX_SECTION_CACHE_ENTRIES) {
+      const oldestKey = sectionCache.keys().next().value;
+      if (oldestKey) sectionCache.delete(oldestKey);
+    }
+    sectionCache.set(cacheKey, { blocks, normalized, totalChunks });
 
     return { ok: true, topic, section, blocks, normalized, totalChunks } as const;
   };

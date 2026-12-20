@@ -32,6 +32,7 @@ import { TopicTtsPlayer, type TtsSyncBlock } from '../components/TopicTtsPlayer'
 import {
   canUserModerateTerm,
   clearTopicScrollProgress,
+  flushPendingReadingProgressPushes,
   getAnonBookmarks,
   getAnonTopicProgress,
   getOfflineTopic,
@@ -337,7 +338,11 @@ export const TopicDetailPage: React.FC<Props> = ({
     if (restoredTopicRef.current === topic.id) return;
     restoredTopicRef.current = topic.id;
     const saved = getTopicReadingProgress(topic.id);
-    recordTopicOpened(topic.id, { topicTitle: topic.title, courseName: topic.course_name });
+    recordTopicOpened(topic.id, {
+      topicTitle: topic.title,
+      courseName: topic.course_name,
+      termId: topic.term_id,
+    });
     if (saved.lastTab) {
       if (saved.lastTab === 'sozlu' && topic.term_kind !== 'staj') {
         setTab('ozet');
@@ -473,6 +478,9 @@ export const TopicDetailPage: React.FC<Props> = ({
         throttleTimer = null;
       }
       persistCurrent();
+      if (didUserScroll) {
+        flushPendingReadingProgressPushes();
+      }
     };
   }, [topic?.id, tab, rsvpOpen]);
 

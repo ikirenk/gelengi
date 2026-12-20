@@ -56,6 +56,7 @@ export interface TtsBackgroundStatus {
   activePriority: TtsPriority | null;
   highQueueLength: number;
   bgQueueLength: number;
+  allCached?: boolean;
 }
 
 export interface TtsJobSnapshot {
@@ -94,19 +95,25 @@ interface PendingJob extends TtsJobSnapshot {
   cancelRequested?: boolean;
 }
 
-interface SchedulerTopicRow {
+interface SchedulerTopicMetaRow {
   id: number;
+  updated_at: string;
+  term_kind: 'donem' | 'staj';
+}
+
+interface SchedulerTopicBodyRow {
   summary: string;
   super_summary: string;
   oral_summary: string;
   oral_super_summary: string;
   high_yield_traps: string;
-  term_kind: 'donem' | 'staj';
 }
+
+export type TtsBgTickResult = 'idle_cached' | 'enqueued' | 'scanned_partial' | 'skipped';
 
 export function extractTopicSectionMarkdown(
   topic: Pick<
-    SchedulerTopicRow,
+    SchedulerTopicBodyRow,
     'summary' | 'super_summary' | 'oral_summary' | 'oral_super_summary' | 'high_yield_traps'
   >,
   section: TtsNoteSection
@@ -307,9 +314,13 @@ export class TtsService {
   private worker: ChildProcessWithoutNullStreams | null = null;
   private workerReadyPromise: Promise<void> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
-  private bgInitialTimer: ReturnType<typeof setTimeout> | null = null;
-  private bgIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  private bgSchedulerTimer: ReturnType<typeof setTimeout> | null = null;
+  private bgDisposed = false;
   private bgTickRunning = false;
+  private bgCheckedSignatures = new Map<string, string>();
+  private bgAllCachedFingerprint: string | null = null;
+  private bgScanCount = 0;
+  private cachedModelStatus: { value: TtsStatusInfo; expiresAt: number } | null = null;
   private lastCpuPercent: number | null = null;
   private activeWorkerCallbacks = new Map<
     string,
@@ -348,7 +359,7 @@ export class TtsService {
     return 'wav';
   }
 
-  detectModelStatus(): TtsStatusInfo {
+  detectModelStatus(forceRefresh = false): TtsStatusInfo {
     const ext = this.resolveExt();
     const effectiveFormat = ext === 'ogg' ? 'opus' : ext;
 
@@ -376,14 +387,21 @@ export class TtsService {
       };
     }
 
+    const now = Date.now();
+    if (!forceRefresh && this.cachedModelStatus && now < this.cachedModelStatus.expiresAt) {
+      return this.cachedModelStatus.value;
+    }
+
     const pkgInstalled = isSherpaPackageInstalled();
     const dirs = collectCandidateDirs(this.config.ttsModelDir);
     const supertonicModel =
       this.config.ttsEngine === 'piper' ? null : detectSupertonicModel(dirs);
     const piperModel = this.config.ttsEngine === 'supertonic' ? null : detectPiperModel(dirs);
 
+    let result: TtsStatusInfo;
+
     if (!pkgInstalled) {
-      return {
+      result = {
         enabled: true,
         ready: false,
         engine: 'unconfigured',
@@ -393,49 +411,51 @@ export class TtsService {
         message: 'Sunucuda sherpa-onnx-node paketi kurulu değil.',
         setupHint: './scripts/setup-tts-model.sh',
       };
-    }
-
-    if (
-      this.config.ttsEngine === 'supertonic' ||
-      (this.config.ttsEngine === 'auto' && supertonicModel)
+    } else if (
+      (this.config.ttsEngine === 'supertonic' ||
+        (this.config.ttsEngine === 'auto' && supertonicModel)) &&
+      supertonicModel
     ) {
-      if (supertonicModel) {
-        return {
-          enabled: true,
-          ready: true,
-          engine: 'supertonic',
-          modelName: supertonicModel,
-          format: effectiveFormat,
-          ext,
-          message: `Supertonic 3 (${supertonicModel}) hazır.`,
-        };
-      }
+      result = {
+        enabled: true,
+        ready: true,
+        engine: 'supertonic',
+        modelName: supertonicModel,
+        format: effectiveFormat,
+        ext,
+        message: `Supertonic 3 (${supertonicModel}) hazır.`,
+      };
+    } else if (
+      (this.config.ttsEngine === 'piper' || (this.config.ttsEngine === 'auto' && piperModel)) &&
+      piperModel
+    ) {
+      result = {
+        enabled: true,
+        ready: true,
+        engine: 'piper',
+        modelName: piperModel,
+        format: effectiveFormat,
+        ext,
+        message: `Piper (${piperModel}) hazır.`,
+      };
+    } else {
+      result = {
+        enabled: true,
+        ready: false,
+        engine: 'unconfigured',
+        modelName: '',
+        format: effectiveFormat,
+        ext,
+        message: 'Sunucuda yerel TTS modeli henüz kurulmamış.',
+        setupHint: './scripts/setup-tts-model.sh',
+      };
     }
 
-    if (this.config.ttsEngine === 'piper' || (this.config.ttsEngine === 'auto' && piperModel)) {
-      if (piperModel) {
-        return {
-          enabled: true,
-          ready: true,
-          engine: 'piper',
-          modelName: piperModel,
-          format: effectiveFormat,
-          ext,
-          message: `Piper (${piperModel}) hazır.`,
-        };
-      }
-    }
-
-    return {
-      enabled: true,
-      ready: false,
-      engine: 'unconfigured',
-      modelName: '',
-      format: effectiveFormat,
-      ext,
-      message: 'Sunucuda yerel TTS modeli henüz kurulmamış.',
-      setupHint: './scripts/setup-tts-model.sh',
+    this.cachedModelStatus = {
+      value: result,
+      expiresAt: now + 30_000,
     };
+    return result;
   }
 
   getBackgroundStatus(): TtsBackgroundStatus {
@@ -446,7 +466,12 @@ export class TtsService {
       activePriority: this.activeJob?.priority ?? null,
       highQueueLength: this.highQueue.length,
       bgQueueLength: this.bgQueue.length,
+      allCached: this.bgAllCachedFingerprint !== null,
     };
+  }
+
+  getBackgroundScanCount(): number {
+    return this.bgScanCount;
   }
 
   buildCacheKey(blocks: TtsMarkdownBlock[], status = this.detectModelStatus()): string {
@@ -474,6 +499,19 @@ export class TtsService {
       // ignore invalid manifest
     }
     return null;
+  }
+
+  hasCachedFiles(cacheKey: string, ext: TtsAudioExt): boolean {
+    const audioPath = path.join(this.config.ttsCacheDir, `${cacheKey}.${ext}`);
+    const manifestPath = path.join(this.config.ttsCacheDir, `${cacheKey}.json`);
+    try {
+      const audioStat = fs.statSync(audioPath);
+      if (!audioStat.isFile() || audioStat.size < 44) return false;
+      const manifestStat = fs.statSync(manifestPath);
+      return manifestStat.isFile() && manifestStat.size >= 2;
+    } catch {
+      return false;
+    }
   }
 
   getCachedFile(
@@ -639,93 +677,209 @@ export class TtsService {
     }
   }
 
-  startBackgroundScheduler(db: Database.Database): void {
-    if (!this.config.ttsBgEnabled || this.bgInitialTimer || this.bgIntervalTimer) {
-      return;
+  private getCorpusFingerprint(db: Database.Database, modelStatus: TtsStatusInfo): string {
+    const row = db
+      .prepare("SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_updated_at FROM topics")
+      .get() as { cnt: number; max_updated_at: string };
+    let cacheDirMtime = 0;
+    try {
+      cacheDirMtime = Math.floor(fs.statSync(this.config.ttsCacheDir).mtimeMs);
+    } catch {
+      cacheDirMtime = 0;
     }
+    return [
+      row.cnt,
+      row.max_updated_at,
+      cacheDirMtime,
+      modelStatus.engine,
+      modelStatus.modelName || 'default',
+      this.config.ttsSpeakerId,
+      modelStatus.ext,
+      NORMALIZER_VERSION,
+    ].join('|');
+  }
 
-    const initialDelay = Math.min(10_000, this.config.ttsBgIntervalMs);
-    this.bgInitialTimer = setTimeout(() => {
-      this.bgInitialTimer = null;
-      void this.tickBackgroundScheduler(db);
-    }, initialDelay);
-    if (typeof this.bgInitialTimer.unref === 'function') {
-      this.bgInitialTimer.unref();
+  private scheduleNextBackgroundTick(db: Database.Database, delayMs: number): void {
+    if (this.bgDisposed || !this.config.ttsBgEnabled) return;
+    if (this.bgSchedulerTimer) {
+      clearTimeout(this.bgSchedulerTimer);
+      this.bgSchedulerTimer = null;
     }
-
-    this.bgIntervalTimer = setInterval(() => {
-      void this.tickBackgroundScheduler(db);
-    }, this.config.ttsBgIntervalMs);
-    if (typeof this.bgIntervalTimer.unref === 'function') {
-      this.bgIntervalTimer.unref();
+    this.bgSchedulerTimer = setTimeout(() => {
+      this.bgSchedulerTimer = null;
+      void this.runScheduledTick(db);
+    }, delayMs);
+    if (typeof this.bgSchedulerTimer.unref === 'function') {
+      this.bgSchedulerTimer.unref();
     }
   }
 
-  private async tickBackgroundScheduler(db: Database.Database): Promise<void> {
-    if (this.bgTickRunning || !this.config.ttsBgEnabled) return;
-    if (this.activeJob || this.highQueue.length > 0 || this.bgQueue.length > 0) return;
+  private async runScheduledTick(db: Database.Database): Promise<void> {
+    if (this.bgDisposed || !this.config.ttsBgEnabled) return;
+    const outcome = await this.tickBackgroundSchedulerNow(db);
+    if (this.bgDisposed) return;
+
+    const nextDelay =
+      outcome === 'idle_cached'
+        ? Math.max(this.config.ttsBgIntervalMs, 60_000)
+        : outcome === 'scanned_partial'
+          ? Math.min(2_000, this.config.ttsBgIntervalMs)
+          : this.config.ttsBgIntervalMs;
+    this.scheduleNextBackgroundTick(db, nextDelay);
+  }
+
+  startBackgroundScheduler(db: Database.Database): void {
+    if (!this.config.ttsBgEnabled || this.bgSchedulerTimer || this.bgDisposed) {
+      return;
+    }
+    const initialDelay = Math.min(10_000, this.config.ttsBgIntervalMs);
+    this.scheduleNextBackgroundTick(db, initialDelay);
+  }
+
+  async tickBackgroundSchedulerNow(db: Database.Database): Promise<TtsBgTickResult> {
+    if (this.bgTickRunning || !this.config.ttsBgEnabled || this.bgDisposed) return 'skipped';
+    if (this.activeJob || this.highQueue.length > 0 || this.bgQueue.length > 0) return 'skipped';
 
     const modelStatus = this.detectModelStatus();
-    if (!modelStatus.enabled || !modelStatus.ready) return;
+    if (!modelStatus.enabled || !modelStatus.ready) return 'skipped';
+
+    // Hızlı yol: konu sayısı, en son güncelleme zamanı ve cache dizini değişmediyse
+    // hiçbir CPU örneklemesi, DB metin okuması veya regex normalizasyonu yapma.
+    try {
+      const preFingerprint = this.getCorpusFingerprint(db, modelStatus);
+      if (this.bgAllCachedFingerprint === preFingerprint) {
+        return 'idle_cached';
+      }
+    } catch {
+      return 'skipped';
+    }
 
     this.bgTickRunning = true;
     try {
       const cpu = await sampleCpuPercent(400);
       this.lastCpuPercent = cpu;
       if (cpu >= this.config.ttsBgCpuThreshold) {
-        return;
+        return 'skipped';
       }
       if (this.activeJob || this.highQueue.length > 0 || this.bgQueue.length > 0) {
-        return;
+        return 'skipped';
       }
 
       const topics = db
         .prepare(
           `
-          SELECT t.id, t.summary, t.super_summary, t.oral_summary, t.oral_super_summary, t.high_yield_traps, tm.kind AS term_kind
+          SELECT t.id, t.updated_at, tm.kind AS term_kind
           FROM topics t
           JOIN courses c ON c.id = t.course_id
           JOIN terms tm ON tm.id = c.term_id
           ORDER BY t.updated_at DESC, t.id ASC
         `
         )
-        .all() as SchedulerTopicRow[];
+        .all() as SchedulerTopicMetaRow[];
+
+      const selectTopicBody = db.prepare(
+        `
+        SELECT summary, super_summary, oral_summary, oral_super_summary, high_yield_traps
+        FROM topics
+        WHERE id = ?
+      `
+      );
+
+      const modelSig = [
+        modelStatus.engine,
+        modelStatus.modelName || 'default',
+        this.config.ttsSpeakerId,
+        modelStatus.ext,
+        NORMALIZER_VERSION,
+      ].join('|');
+
+      const validKeys = new Set<string>();
+      const MAX_INSPECT_PER_TICK = 4;
+      let inspectedThisTick = 0;
+      let hitCap = false;
 
       for (const topic of topics) {
+        if (this.bgDisposed || this.activeJob || this.highQueue.length > 0 || this.bgQueue.length > 0) {
+          return 'skipped';
+        }
         const sections: TtsNoteSection[] =
           topic.term_kind === 'staj' ? ['ozet', 'super', 'sozlu'] : ['ozet', 'super'];
+        let topicBody: SchedulerTopicBodyRow | undefined;
+
         for (const section of sections) {
-          const md = extractTopicSectionMarkdown(topic, section);
+          const sigKey = `${topic.id}:${section}`;
+          validKeys.add(sigKey);
+          const sig = `${topic.updated_at}|${modelSig}`;
+          if (this.bgCheckedSignatures.get(sigKey) === sig) {
+            continue;
+          }
+          if (inspectedThisTick >= MAX_INSPECT_PER_TICK) {
+            hitCap = true;
+            break;
+          }
+
+          if (!topicBody) {
+            topicBody = selectTopicBody.get(topic.id) as SchedulerTopicBodyRow | undefined;
+            if (!topicBody) {
+              this.bgCheckedSignatures.set(sigKey, sig);
+              continue;
+            }
+          }
+
+          const md = extractTopicSectionMarkdown(topicBody, section);
           const blocks = splitMarkdownIntoBlocks(md);
-          if (blocks.length === 0) continue;
+          inspectedThisTick += 1;
+          this.bgScanCount += 1;
+
+          if (blocks.length === 0) {
+            this.bgCheckedSignatures.set(sigKey, sig);
+            await new Promise<void>((r) => setImmediate(r));
+            continue;
+          }
 
           const cacheKey = this.buildCacheKey(blocks, modelStatus);
-          if (this.getCachedFile(cacheKey, modelStatus.ext)) continue;
+          if (this.hasCachedFiles(cacheKey, modelStatus.ext)) {
+            this.bgCheckedSignatures.set(sigKey, sig);
+            await new Promise<void>((r) => setImmediate(r));
+            continue;
+          }
 
           const existing = this.jobsByKey.get(cacheKey);
           if (existing && (existing.status === 'queued' || existing.status === 'generating')) {
             continue;
           }
 
+          this.bgAllCachedFingerprint = null;
           this.enqueueSynthesis(cacheKey, blocks, 'background', modelStatus);
-          return;
+          return 'enqueued';
         }
+        if (hitCap) break;
       }
+
+      if (!hitCap) {
+        for (const key of this.bgCheckedSignatures.keys()) {
+          if (!validKeys.has(key)) {
+            this.bgCheckedSignatures.delete(key);
+          }
+        }
+        this.bgAllCachedFingerprint = this.getCorpusFingerprint(db, modelStatus);
+        return 'idle_cached';
+      }
+
+      return 'scanned_partial';
     } catch {
       // DB kapanmış veya erişilemiyorsa sessizce atla
+      return 'skipped';
     } finally {
       this.bgTickRunning = false;
     }
   }
 
   dispose(): void {
-    if (this.bgInitialTimer) {
-      clearTimeout(this.bgInitialTimer);
-      this.bgInitialTimer = null;
-    }
-    if (this.bgIntervalTimer) {
-      clearInterval(this.bgIntervalTimer);
-      this.bgIntervalTimer = null;
+    this.bgDisposed = true;
+    if (this.bgSchedulerTimer) {
+      clearTimeout(this.bgSchedulerTimer);
+      this.bgSchedulerTimer = null;
     }
     this.stopWorker();
     this.highQueue = [];

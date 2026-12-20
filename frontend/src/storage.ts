@@ -369,9 +369,11 @@ export interface TopicTtsEntry {
 }
 
 export interface TopicReadingProgress {
+  termId?: number;
   topicTitle?: string;
   courseName?: string;
   lastOpenedAt?: number;
+  serverUpdatedAt?: number;
   lastTab?: NoteReadingTab;
   scrollByTab?: Partial<Record<NoteReadingTab, TopicScrollEntry>>;
   rsvpByTab?: Partial<Record<NoteReadingTab, TopicRsvpEntry>>;
@@ -380,6 +382,7 @@ export interface TopicReadingProgress {
 
 export interface LastStudiedTopic {
   topicId: number;
+  termId?: number;
   topicTitle: string;
   courseName?: string;
   lastTab: NoteReadingTab;
@@ -397,8 +400,46 @@ export interface RsvpPrefs {
 }
 
 const READING_PROGRESS_KEY = 'gelengi_reading_progress_v1';
+const READING_PROGRESS_OWNER_KEY = 'gelengi_reading_progress_owner_v1';
 const RSVP_PREFS_KEY = 'gelengi_rsvp_prefs_v1';
 const MAX_STORED_READING_TOPICS = 200;
+let readingSyncUserId: number | null = null;
+let lastPullAllAtMs = 0;
+let pullAllInFlight: Promise<void> | null = null;
+
+function canSyncReadingProgress(): boolean {
+  return Boolean(getStoredToken()) || readingSyncUserId !== null;
+}
+
+export function clearReadingProgressCache(): void {
+  for (const timer of pushTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  pushTimers.clear();
+  lastPullAllAtMs = 0;
+  try {
+    localStorage.removeItem(READING_PROGRESS_KEY);
+    localStorage.removeItem(READING_PROGRESS_OWNER_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function setReadingSyncUserId(userId: number | null): void {
+  if (userId !== null) {
+    try {
+      const prevOwnerRaw = localStorage.getItem(READING_PROGRESS_OWNER_KEY);
+      const prevOwner = prevOwnerRaw ? Number(prevOwnerRaw) : null;
+      if (prevOwner !== null && Number.isInteger(prevOwner) && prevOwner > 0 && prevOwner !== userId) {
+        clearReadingProgressCache();
+      }
+      localStorage.setItem(READING_PROGRESS_OWNER_KEY, String(userId));
+    } catch {
+      // ignore storage errors
+    }
+  }
+  readingSyncUserId = userId;
+}
 
 function loadReadingProgressMap(): Record<string, TopicReadingProgress> {
   try {
@@ -413,7 +454,7 @@ function loadReadingProgressMap(): Record<string, TopicReadingProgress> {
 }
 
 function getLatestEntryTimestamp(entry: TopicReadingProgress): number {
-  let latest = entry.lastOpenedAt || 0;
+  let latest = Math.max(entry.lastOpenedAt || 0, entry.serverUpdatedAt || 0);
   for (const v of Object.values(entry.scrollByTab || {})) {
     if (v && v.updatedAt > latest) latest = v.updatedAt;
   }
@@ -460,12 +501,16 @@ function mergeReadingEntry(
       ? remote.lastTab ?? local.lastTab
       : local.lastTab ?? remote.lastTab;
   const lastOpenedAt = Math.max(local.lastOpenedAt || 0, remote.lastOpenedAt || 0);
+  const serverUpdatedAt = Math.max(local.serverUpdatedAt || 0, remote.serverUpdatedAt || 0);
+  const termId = remote.termId ?? local.termId;
 
   return {
+    ...(termId !== undefined ? { termId } : {}),
     topicTitle: remote.topicTitle || local.topicTitle,
     courseName: remote.courseName ?? local.courseName,
     ...(lastTab ? { lastTab } : {}),
     ...(lastOpenedAt > 0 ? { lastOpenedAt } : {}),
+    ...(serverUpdatedAt > 0 ? { serverUpdatedAt } : {}),
     ...(mergeTabMap(local.scrollByTab, remote.scrollByTab)
       ? { scrollByTab: mergeTabMap(local.scrollByTab, remote.scrollByTab) }
       : {}),
@@ -485,8 +530,8 @@ function dispatchReadingSynced(): void {
 }
 
 async function pushTopicReadingProgressNow(topicId: number): Promise<void> {
+  if (!canSyncReadingProgress()) return;
   const token = getStoredToken();
-  if (!token) return;
   const entry = getTopicReadingProgress(topicId);
   if (!getLatestEntryTimestamp(entry)) return;
 
@@ -498,24 +543,36 @@ async function pushTopicReadingProgressNow(topicId: number): Promise<void> {
     ...(entry.ttsByTab ? { ttsByTab: entry.ttsByTab } : {}),
   };
 
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
   try {
     const res = await fetch(`/api/notes/topics/${topicId}/reading-progress`, {
       method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
+      headers,
       credentials: 'include',
       keepalive: true,
       body: JSON.stringify(payload),
     });
     if (!res.ok) return;
-    const data = (await res.json()) as { progress?: TopicReadingProgress };
-    if (data.progress) {
+    const data = (await res.json()) as {
+      progress?: TopicReadingProgress;
+      updated_at_ms?: number;
+    };
+    if (data.progress || data.updated_at_ms) {
       const map = loadReadingProgressMap();
       const key = String(topicId);
-      map[key] = mergeReadingEntry(map[key] || {}, data.progress);
+      const remoteMerged: TopicReadingProgress = {
+        ...(data.progress || {}),
+        ...(data.updated_at_ms ? { serverUpdatedAt: data.updated_at_ms } : {}),
+      };
+      map[key] = mergeReadingEntry(map[key] || {}, remoteMerged);
       persistReadingProgressMap(map);
+      dispatchReadingSynced();
     }
   } catch {
     // Ağ çevrimdışıysa yerel kopya korunur
@@ -523,7 +580,7 @@ async function pushTopicReadingProgressNow(topicId: number): Promise<void> {
 }
 
 export function scheduleReadingProgressPush(topicId: number, immediate = false): void {
-  if (!getStoredToken() || !Number.isInteger(topicId) || topicId <= 0) return;
+  if (!canSyncReadingProgress() || !Number.isInteger(topicId) || topicId <= 0) return;
   const prevTimer = pushTimers.get(topicId);
   if (prevTimer !== undefined) {
     window.clearTimeout(prevTimer);
@@ -540,8 +597,32 @@ export function scheduleReadingProgressPush(topicId: number, immediate = false):
   pushTimers.set(topicId, timer);
 }
 
+export function flushPendingReadingProgressPushes(): void {
+  if (!canSyncReadingProgress() || pushTimers.size === 0) return;
+  const topicIds = Array.from(pushTimers.keys());
+  for (const timer of pushTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  pushTimers.clear();
+  for (const topicId of topicIds) {
+    void pushTopicReadingProgressNow(topicId);
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => {
+    flushPendingReadingProgressPushes();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushPendingReadingProgressPushes();
+    }
+  });
+}
+
 export interface RemoteReadingProgressItem {
   topic_id: number;
+  term_id?: number;
   topic_title?: string;
   course_name?: string;
   last_tab?: NoteReadingTab;
@@ -557,6 +638,8 @@ export function mergeRemoteReadingProgress(items: RemoteReadingProgressItem[]): 
     const key = String(item.topic_id);
     const remoteEntry: TopicReadingProgress = {
       ...(item.progress || {}),
+      ...(item.term_id !== undefined ? { termId: item.term_id } : {}),
+      ...(item.updated_at_ms ? { serverUpdatedAt: item.updated_at_ms } : {}),
       topicTitle: item.topic_title || item.progress?.topicTitle,
       courseName: item.course_name ?? item.progress?.courseName,
       lastTab: item.progress?.lastTab || item.last_tab,
@@ -567,22 +650,34 @@ export function mergeRemoteReadingProgress(items: RemoteReadingProgressItem[]): 
   dispatchReadingSynced();
 }
 
-export async function pullAllReadingProgressFromServer(): Promise<void> {
-  if (!getStoredToken()) return;
-  try {
-    const res = await apiFetch<{ items: RemoteReadingProgressItem[] }>('/api/notes/reading-progress');
-    if (Array.isArray(res.items)) {
-      mergeRemoteReadingProgress(res.items);
+export async function pullAllReadingProgressFromServer(force = false): Promise<void> {
+  if (!canSyncReadingProgress()) return;
+  const now = Date.now();
+  if (!force && pullAllInFlight) return pullAllInFlight;
+  if (!force && now - lastPullAllAtMs < 3000) return;
+
+  const task = (async () => {
+    try {
+      const res = await apiFetch<{ items: RemoteReadingProgressItem[] }>('/api/notes/reading-progress');
+      lastPullAllAtMs = Date.now();
+      if (Array.isArray(res.items)) {
+        mergeRemoteReadingProgress(res.items);
+      }
+    } catch {
+      // Çevrimdışı veya yetkisiz durumda sessizce geç
+    } finally {
+      pullAllInFlight = null;
     }
-  } catch {
-    // Çevrimdışı veya yetkisiz durumda sessizce geç
-  }
+  })();
+
+  pullAllInFlight = task;
+  return task;
 }
 
 export async function pullTopicReadingProgressFromServer(
   topicId: number
 ): Promise<TopicReadingProgress | null> {
-  if (!getStoredToken() || !Number.isInteger(topicId) || topicId <= 0) return null;
+  if (!canSyncReadingProgress() || !Number.isInteger(topicId) || topicId <= 0) return null;
   try {
     const res = await apiFetch<{ progress: TopicReadingProgress | null; updated_at_ms: number }>(
       `/api/notes/topics/${topicId}/reading-progress`
@@ -593,7 +688,11 @@ export async function pullTopicReadingProgressFromServer(
     const localTs = getLatestEntryTimestamp(localEntry);
 
     if (res.progress) {
-      const merged = mergeReadingEntry(localEntry, res.progress);
+      const remoteWithServerTs: TopicReadingProgress = {
+        ...res.progress,
+        ...(res.updated_at_ms ? { serverUpdatedAt: res.updated_at_ms } : {}),
+      };
+      const merged = mergeReadingEntry(localEntry, remoteWithServerTs);
       map[key] = merged;
       persistReadingProgressMap(map);
       dispatchReadingSynced();
@@ -639,19 +738,21 @@ export function getTopicReadingProgress(topicId: number): TopicReadingProgress {
 
 export function recordTopicOpened(
   topicId: number,
-  meta: { topicTitle: string; courseName?: string }
+  meta: { topicTitle: string; courseName?: string; termId?: number }
 ): void {
   const map = loadReadingProgressMap();
   const key = String(topicId);
   const current = map[key] || {};
   map[key] = {
     ...current,
+    ...(meta.termId !== undefined ? { termId: meta.termId } : {}),
     topicTitle: meta.topicTitle || current.topicTitle,
     courseName: meta.courseName ?? current.courseName,
     lastOpenedAt: Date.now(),
   };
   persistReadingProgressMap(map);
-  scheduleReadingProgressPush(topicId);
+  dispatchReadingSynced();
+  scheduleReadingProgressPush(topicId, true);
 }
 
 export function saveTopicScrollProgress(
@@ -808,6 +909,7 @@ export function getLastStudiedTopic(): LastStudiedTopic | null {
 
   return {
     topicId: bestId,
+    ...(bestEntry.termId !== undefined ? { termId: bestEntry.termId } : {}),
     topicTitle: bestEntry.topicTitle || `Konu #${bestId}`,
     courseName: bestEntry.courseName,
     lastTab,
