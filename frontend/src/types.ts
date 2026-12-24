@@ -66,6 +66,7 @@ export interface TopicDetail extends TopicListItem {
   term_id: number;
   term_name: string;
   term_kind?: 'donem' | 'staj';
+  abbreviations?: Record<string, string>;
 }
 
 export interface ExtraNote {

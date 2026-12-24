@@ -25,7 +25,7 @@ import {
 import { apiFetch } from '../api';
 import { CardOriginBadge } from '../components/CardOriginBadge';
 import { ContentDisclaimerBox } from '../components/LegalNoticeModal';
-import { ClozeProvider, MarkdownBlock } from '../components/MarkdownBlock';
+import { AbbreviationProvider, ClozeProvider, MarkdownBlock } from '../components/MarkdownBlock';
 import { PersonalScratchpad } from '../components/PersonalScratchpad';
 import { RsvpReaderModal } from '../components/RsvpReaderModal';
 import { TopicTtsPlayer, type TtsSyncBlock } from '../components/TopicTtsPlayer';
@@ -992,6 +992,10 @@ export const TopicDetailPage: React.FC<Props> = ({
             )}
 
             <div className="pt-4">
+              <AbbreviationProvider
+                enabled={isNoteReadMode}
+                abbreviations={topic.abbreviations || {}}
+              >
               {tab === 'ozet' && (
                 <PersonalScratchpad
                   topicId={topic.id}
@@ -1099,6 +1103,7 @@ export const TopicDetailPage: React.FC<Props> = ({
                   )}
                 </PersonalScratchpad>
               )}
+              </AbbreviationProvider>
 
           {tab === 'ek' && (
             <div className="space-y-5">

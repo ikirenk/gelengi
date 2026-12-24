@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 interface ClozeContextValue {
   active: boolean;
@@ -26,6 +26,280 @@ export const ClozeProvider: React.FC<{
     {children}
   </ClozeContext.Provider>
 );
+
+interface TooltipState {
+  term: string;
+  definition: string;
+  left: number;
+  top: number;
+  placement: 'above' | 'below';
+  pinned: boolean;
+}
+
+interface AbbreviationContextValue {
+  enabled: boolean;
+  map: Record<string, string>;
+  regex: RegExp | null;
+  showHover: (el: HTMLElement, term: string, definition: string) => void;
+  hideHover: (term: string) => void;
+  togglePinned: (el: HTMLElement, term: string, definition: string) => void;
+}
+
+const DEFAULT_ABBR_CTX: AbbreviationContextValue = {
+  enabled: false,
+  map: {},
+  regex: null,
+  showHover: () => undefined,
+  hideHover: () => undefined,
+  togglePinned: () => undefined,
+};
+
+const AbbreviationContext = createContext<AbbreviationContextValue>(DEFAULT_ABBR_CTX);
+
+const WORD_CHAR_RE = /[A-Za-zÇĞİÖŞÜçğıöşü0-9]/;
+const GLOSSARY_SECTION_HEADING_RE = /^#{1,6}\s+.*kısaltma/i;
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function computeTooltipPosition(el: HTMLElement): {
+  left: number;
+  top: number;
+  placement: 'above' | 'below';
+} {
+  const rect = el.getBoundingClientRect();
+  const margin = 16;
+  const approxHalfWidth = Math.min(160, Math.max(90, (window.innerWidth - margin * 2) / 2));
+  const rawCenter = rect.left + rect.width / 2;
+  const clampedLeft = Math.max(
+    margin + approxHalfWidth,
+    Math.min(window.innerWidth - margin - approxHalfWidth, rawCenter)
+  );
+  const placement: 'above' | 'below' = rect.top < 110 ? 'below' : 'above';
+  const top = placement === 'above' ? rect.top - 8 : rect.bottom + 8;
+  return { left: clampedLeft, top, placement };
+}
+
+export const AbbreviationProvider: React.FC<{
+  enabled: boolean;
+  abbreviations: Record<string, string>;
+  children: React.ReactNode;
+}> = ({ enabled, abbreviations, children }) => {
+  const [tooltip, setTooltip] = useState<TooltipState | null>(null);
+  const activeAnchorRef = useRef<HTMLElement | null>(null);
+
+  const regex = useMemo(() => {
+    if (!enabled) return null;
+    const keys = Object.keys(abbreviations)
+      .filter((k) => k.length >= 2 && Boolean(abbreviations[k]))
+      .sort((a, b) => b.length - a.length);
+    if (keys.length === 0) return null;
+    try {
+      return new RegExp(`(${keys.map(escapeRegexLiteral).join('|')})`, 'g');
+    } catch {
+      return null;
+    }
+  }, [enabled, abbreviations]);
+
+  const showHover = useCallback((el: HTMLElement, term: string, definition: string) => {
+    activeAnchorRef.current = el;
+    const pos = computeTooltipPosition(el);
+    setTooltip((prev) => {
+      if (prev?.pinned && prev.term !== term) return prev;
+      return { term, definition, ...pos, pinned: prev?.pinned && prev.term === term ? true : false };
+    });
+  }, []);
+
+  const hideHover = useCallback((term: string) => {
+    setTooltip((prev) => {
+      if (!prev || prev.pinned || prev.term !== term) return prev;
+      activeAnchorRef.current = null;
+      return null;
+    });
+  }, []);
+
+  const togglePinned = useCallback((el: HTMLElement, term: string, definition: string) => {
+    setTooltip((prev) => {
+      if (prev?.pinned && prev.term === term && activeAnchorRef.current === el) {
+        activeAnchorRef.current = null;
+        return null;
+      }
+      activeAnchorRef.current = el;
+      const pos = computeTooltipPosition(el);
+      return { term, definition, ...pos, pinned: true };
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!enabled) {
+      activeAnchorRef.current = null;
+      setTooltip(null);
+    }
+  }, [enabled]);
+
+  useEffect(() => {
+    if (!tooltip) return;
+    const close = () => {
+      activeAnchorRef.current = null;
+      setTooltip(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (activeAnchorRef.current && target && activeAnchorRef.current.contains(target)) {
+        return;
+      }
+      if (target instanceof Element && target.closest('[data-abbr-tooltip="true"]')) {
+        return;
+      }
+      close();
+    };
+    window.addEventListener('scroll', close, { passive: true });
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      window.removeEventListener('scroll', close);
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, [tooltip]);
+
+  const ctxValue = useMemo<AbbreviationContextValue>(
+    () => ({
+      enabled: enabled && Boolean(regex),
+      map: abbreviations,
+      regex,
+      showHover,
+      hideHover,
+      togglePinned,
+    }),
+    [enabled, abbreviations, regex, showHover, hideHover, togglePinned]
+  );
+
+  return (
+    <AbbreviationContext.Provider value={ctxValue}>
+      {children}
+      {tooltip && enabled && (
+        <div
+          data-abbr-tooltip="true"
+          role="tooltip"
+          style={{
+            left: `${tooltip.left}px`,
+            top: `${tooltip.top}px`,
+            transform: tooltip.placement === 'above' ? 'translate(-50%, -100%)' : 'translate(-50%, 0)',
+          }}
+          className="fixed z-50 max-w-[min(320px,calc(100vw-32px))] rounded-xl border border-stone-200 bg-white px-3 py-2 text-left text-xs leading-snug text-stone-800 shadow-xl dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <span className="font-bold text-clinic-teal dark:text-emerald-400">
+              {tooltip.term}
+            </span>
+            {tooltip.pinned && (
+              <button
+                type="button"
+                onClick={() => {
+                  activeAnchorRef.current = null;
+                  setTooltip(null);
+                }}
+                className="shrink-0 text-[10px] font-semibold text-stone-400 hover:text-stone-700 dark:hover:text-stone-200"
+              >
+                Kapat
+              </button>
+            )}
+          </div>
+          <div className="mt-0.5 text-stone-700 dark:text-stone-200">{tooltip.definition}</div>
+        </div>
+      )}
+    </AbbreviationContext.Provider>
+  );
+};
+
+const AbbreviationToken: React.FC<{
+  term: string;
+  definition: string;
+}> = ({ term, definition }) => {
+  const cloze = useClozeContext();
+  const abbr = useContext(AbbreviationContext);
+
+  if (cloze.active || !abbr.enabled) {
+    return <>{term}</>;
+  }
+
+  return (
+    <abbr
+      tabIndex={0}
+      aria-label={`${term}: ${definition}`}
+      onPointerEnter={(e) => {
+        if (e.pointerType === 'mouse') {
+          abbr.showHover(e.currentTarget, term, definition);
+        }
+      }}
+      onPointerLeave={(e) => {
+        if (e.pointerType === 'mouse') {
+          abbr.hideHover(term);
+        }
+      }}
+      onClick={(e) => {
+        e.stopPropagation();
+        abbr.togglePinned(e.currentTarget, term, definition);
+      }}
+      onFocus={(e) => abbr.showHover(e.currentTarget, term, definition)}
+      onBlur={() => abbr.hideHover(term)}
+      className="cursor-help rounded-[2px] border-b border-dotted border-clinic-teal/70 no-underline transition hover:bg-emerald-50/80 focus:bg-emerald-50/80 focus:outline-none dark:border-emerald-400/70 dark:hover:bg-emerald-950/50 dark:focus:bg-emerald-950/50"
+    >
+      {term}
+    </abbr>
+  );
+};
+
+function renderPlainTextWithAbbreviations(
+  text: string,
+  abbr: AbbreviationContextValue,
+  allowAbbr: boolean,
+  keyPrefix: string
+): React.ReactNode {
+  if (!allowAbbr || !abbr.enabled || !abbr.regex || !text) {
+    return text;
+  }
+
+  const re = new RegExp(abbr.regex.source, 'g');
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+
+  while ((match = re.exec(text)) !== null) {
+    const start = match.index;
+    const term = match[0];
+    const end = start + term.length;
+
+    const prevChar = start > 0 ? text[start - 1] : '';
+    const nextChar = end < text.length ? text[end] : '';
+    if ((prevChar && WORD_CHAR_RE.test(prevChar)) || (nextChar && WORD_CHAR_RE.test(nextChar))) {
+      continue;
+    }
+
+    const definition = abbr.map[term];
+    if (!definition) continue;
+
+    if (start > lastIndex) {
+      nodes.push(text.slice(lastIndex, start));
+    }
+    nodes.push(
+      <AbbreviationToken key={`${keyPrefix}-ab-${idx++}`} term={term} definition={definition} />
+    );
+    lastIndex = end;
+  }
+
+  if (nodes.length === 0) return text;
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
 
 const ClozeChip: React.FC<{
   children: React.ReactNode;
@@ -162,20 +436,25 @@ function cleanStrayBoldMarkers(text: string): string {
 const TOKEN_RE =
   /(\$\$[^$\n]+\$\$|\$[^$\n]+\$|`[^`\n]+`|\*\*\*[^*\n]+\*\*\*|\*\*[^*\n]+\*\*|\{\{[^}]+\}\}|==[^=]+==|\*(?!\s)[^*\n]+?(?<!\s)\*)/g;
 
-function renderInnerFormatting(text: string): React.ReactNode {
+function renderInnerFormatting(
+  text: string,
+  abbr: AbbreviationContextValue,
+  allowAbbr: boolean,
+  keyPrefix = 'if'
+): React.ReactNode {
   const parts = text.split(/(\$\$[^$\n]+\$\$|\$[^$\n]+\$|`[^`\n]+`|\*(?!\s)[^*\n]+?(?<!\s)\*)/g);
   return parts.map((p, i) => {
     if (!p) return null;
     if (p.startsWith('$$') && p.endsWith('$$') && p.length > 4) {
-      return renderLatexInline(p.slice(2, -2), `mi-${i}`);
+      return renderLatexInline(p.slice(2, -2), `${keyPrefix}-mi-${i}`);
     }
     if (p.startsWith('$') && p.endsWith('$') && p.length > 2) {
-      return renderLatexInline(p.slice(1, -1), `mi-${i}`);
+      return renderLatexInline(p.slice(1, -1), `${keyPrefix}-mi-${i}`);
     }
     if (p.startsWith('`') && p.endsWith('`') && p.length > 2) {
       return (
         <code
-          key={`ic-${i}`}
+          key={`${keyPrefix}-ic-${i}`}
           className="rounded bg-stone-100 px-1 py-0.5 font-mono text-[12px] dark:bg-stone-800"
         >
           {p.slice(1, -1)}
@@ -184,30 +463,40 @@ function renderInnerFormatting(text: string): React.ReactNode {
     }
     if (p.startsWith('*') && p.endsWith('*') && p.length > 2) {
       return (
-        <em key={`em-${i}`} className="italic">
-          {p.slice(1, -1)}
+        <em key={`${keyPrefix}-em-${i}`} className="italic">
+          {renderPlainTextWithAbbreviations(
+            p.slice(1, -1),
+            abbr,
+            allowAbbr,
+            `${keyPrefix}-em-${i}`
+          )}
         </em>
       );
     }
-    return p;
+    return renderPlainTextWithAbbreviations(p, abbr, allowAbbr, `${keyPrefix}-tx-${i}`);
   });
 }
 
-function renderInlineTokens(rawText: string): React.ReactNode {
+function renderInlineTokens(
+  rawText: string,
+  abbr: AbbreviationContextValue,
+  allowAbbr: boolean,
+  keyPrefix = 'in'
+): React.ReactNode {
   const text = cleanStrayBoldMarkers(rawText);
   const parts = text.split(TOKEN_RE);
   return parts.map((p, i) => {
     if (!p) return null;
     if (p.startsWith('$$') && p.endsWith('$$') && p.length > 4) {
-      return renderLatexInline(p.slice(2, -2), `m-${i}`);
+      return renderLatexInline(p.slice(2, -2), `${keyPrefix}-m-${i}`);
     }
     if (p.startsWith('$') && p.endsWith('$') && p.length > 2) {
-      return renderLatexInline(p.slice(1, -1), `m-${i}`);
+      return renderLatexInline(p.slice(1, -1), `${keyPrefix}-m-${i}`);
     }
     if (p.startsWith('`') && p.endsWith('`') && p.length > 2) {
       return (
         <code
-          key={`c-${i}`}
+          key={`${keyPrefix}-c-${i}`}
           className="rounded bg-stone-100 px-1 py-0.5 font-mono text-[12px] text-stone-800 dark:bg-stone-800 dark:text-stone-200"
         >
           {p.slice(1, -1)}
@@ -216,40 +505,40 @@ function renderInlineTokens(rawText: string): React.ReactNode {
     }
     if (p.startsWith('***') && p.endsWith('***') && p.length > 6) {
       return (
-        <ClozeChip key={`bi-${i}`} variant="boldItalic">
-          {renderInnerFormatting(p.slice(3, -3))}
+        <ClozeChip key={`${keyPrefix}-bi-${i}`} variant="boldItalic">
+          {renderInnerFormatting(p.slice(3, -3), abbr, allowAbbr, `${keyPrefix}-bi-${i}`)}
         </ClozeChip>
       );
     }
     if (p.startsWith('**') && p.endsWith('**') && p.length > 4) {
       return (
-        <ClozeChip key={`b-${i}`} variant="bold">
-          {renderInnerFormatting(p.slice(2, -2))}
+        <ClozeChip key={`${keyPrefix}-b-${i}`} variant="bold">
+          {renderInnerFormatting(p.slice(2, -2), abbr, allowAbbr, `${keyPrefix}-b-${i}`)}
         </ClozeChip>
       );
     }
     if (p.startsWith('{{') && p.endsWith('}}') && p.length > 4) {
       return (
-        <ClozeChip key={`cl-${i}`} variant="cloze">
-          {renderInnerFormatting(p.slice(2, -2))}
+        <ClozeChip key={`${keyPrefix}-cl-${i}`} variant="cloze">
+          {renderInnerFormatting(p.slice(2, -2), abbr, allowAbbr, `${keyPrefix}-cl-${i}`)}
         </ClozeChip>
       );
     }
     if (p.startsWith('==') && p.endsWith('==') && p.length > 4) {
       return (
-        <ClozeChip key={`hl-${i}`} variant="highlight">
-          {renderInnerFormatting(p.slice(2, -2))}
+        <ClozeChip key={`${keyPrefix}-hl-${i}`} variant="highlight">
+          {renderInnerFormatting(p.slice(2, -2), abbr, allowAbbr, `${keyPrefix}-hl-${i}`)}
         </ClozeChip>
       );
     }
     if (p.startsWith('*') && p.endsWith('*') && p.length > 2) {
       return (
-        <em key={`it-${i}`} className="italic">
-          {renderInnerFormatting(p.slice(1, -1))}
+        <em key={`${keyPrefix}-it-${i}`} className="italic">
+          {renderInnerFormatting(p.slice(1, -1), abbr, allowAbbr, `${keyPrefix}-it-${i}`)}
         </em>
       );
     }
-    return p;
+    return renderPlainTextWithAbbreviations(p, abbr, allowAbbr, `${keyPrefix}-t-${i}`);
   });
 }
 
@@ -290,14 +579,17 @@ interface Props {
 }
 
 export const MarkdownBlock: React.FC<Props> = ({ content }) => {
+  const abbr = useContext(AbbreviationContext);
   const lines = content.split('\n');
   const elements: React.ReactNode[] = [];
+  let inGlossarySection = false;
   let i = 0;
 
   while (i < lines.length) {
     const raw = lines[i];
     const line = raw.trimEnd();
     const trimmed = line.trim();
+    const allowAbbr = !inGlossarySection;
 
     if (!trimmed) {
       elements.push(<div key={`sp-${i}`} className="h-1" />);
@@ -331,7 +623,7 @@ export const MarkdownBlock: React.FC<Props> = ({ content }) => {
                     key={hIdx}
                     className="border-b border-r border-stone-200 px-3 py-2 font-bold last:border-r-0 dark:border-stone-700"
                   >
-                    {renderInlineTokens(h)}
+                    {renderInlineTokens(h, abbr, allowAbbr, `th-${i}-${hIdx}`)}
                   </th>
                 ))}
               </tr>
@@ -344,7 +636,7 @@ export const MarkdownBlock: React.FC<Props> = ({ content }) => {
                       key={cIdx}
                       className="border-r border-stone-200 px-3 py-2 last:border-r-0 dark:border-stone-700"
                     >
-                      {renderInlineTokens(row[cIdx] ?? '')}
+                      {renderInlineTokens(row[cIdx] ?? '', abbr, allowAbbr, `td-${i}-${rIdx}-${cIdx}`)}
                     </td>
                   ))}
                 </tr>
@@ -367,48 +659,52 @@ export const MarkdownBlock: React.FC<Props> = ({ content }) => {
 
     // Başlıklar (# .. ####)
     if (trimmed.startsWith('#### ')) {
+      inGlossarySection = GLOSSARY_SECTION_HEADING_RE.test(trimmed);
       elements.push(
         <h5
           key={`h4-${i}`}
           className="pt-1.5 text-sm font-bold text-stone-900 dark:text-stone-100"
         >
-          {renderInlineTokens(trimmed.slice(5))}
+          {renderInlineTokens(trimmed.slice(5), abbr, !inGlossarySection, `h4-${i}`)}
         </h5>
       );
       i += 1;
       continue;
     }
     if (trimmed.startsWith('### ')) {
+      inGlossarySection = GLOSSARY_SECTION_HEADING_RE.test(trimmed);
       elements.push(
         <h4
           key={`h3-${i}`}
           className="pt-2 text-base font-semibold text-clinic-teal dark:text-emerald-400"
         >
-          {renderInlineTokens(trimmed.slice(4))}
+          {renderInlineTokens(trimmed.slice(4), abbr, !inGlossarySection, `h3-${i}`)}
         </h4>
       );
       i += 1;
       continue;
     }
     if (trimmed.startsWith('## ')) {
+      inGlossarySection = GLOSSARY_SECTION_HEADING_RE.test(trimmed);
       elements.push(
         <h3
           key={`h2-${i}`}
           className="pt-2 text-lg font-bold text-stone-900 dark:text-stone-100"
         >
-          {renderInlineTokens(trimmed.slice(3))}
+          {renderInlineTokens(trimmed.slice(3), abbr, !inGlossarySection, `h2-${i}`)}
         </h3>
       );
       i += 1;
       continue;
     }
     if (trimmed.startsWith('# ')) {
+      inGlossarySection = GLOSSARY_SECTION_HEADING_RE.test(trimmed);
       elements.push(
         <h2
           key={`h1-${i}`}
           className="pt-2 text-lg font-extrabold text-clinic-teal dark:text-emerald-300"
         >
-          {renderInlineTokens(trimmed.slice(2))}
+          {renderInlineTokens(trimmed.slice(2), abbr, !inGlossarySection, `h1-${i}`)}
         </h2>
       );
       i += 1;
@@ -422,7 +718,7 @@ export const MarkdownBlock: React.FC<Props> = ({ content }) => {
           key={`bq-${i}`}
           className="border-l-4 border-clinic-teal/70 bg-emerald-50/40 px-3 py-1.5 text-sm text-stone-700 dark:bg-emerald-950/20 dark:text-stone-300"
         >
-          {renderInlineTokens(trimmed.slice(2))}
+          {renderInlineTokens(trimmed.slice(2), abbr, allowAbbr, `bq-${i}`)}
         </blockquote>
       );
       i += 1;
@@ -442,7 +738,9 @@ export const MarkdownBlock: React.FC<Props> = ({ content }) => {
               level === 0 ? 'bg-clinic-amber' : 'border border-clinic-amber bg-transparent'
             }`}
           />
-          <span className="min-w-0 flex-1">{renderInlineTokens(bulletMatch[2])}</span>
+          <span className="min-w-0 flex-1">
+            {renderInlineTokens(bulletMatch[2], abbr, allowAbbr, `ul-${i}`)}
+          </span>
         </div>
       );
       i += 1;
@@ -458,14 +756,18 @@ export const MarkdownBlock: React.FC<Props> = ({ content }) => {
       elements.push(
         <div key={`ol-${i}`} className={`flex gap-2 ${padClasses[level]}`}>
           <span className="shrink-0 font-semibold text-clinic-teal">{numMatch[2]}</span>
-          <span className="min-w-0 flex-1">{renderInlineTokens(numMatch[3])}</span>
+          <span className="min-w-0 flex-1">
+            {renderInlineTokens(numMatch[3], abbr, allowAbbr, `ol-${i}`)}
+          </span>
         </div>
       );
       i += 1;
       continue;
     }
 
-    elements.push(<p key={`p-${i}`}>{renderInlineTokens(trimmed)}</p>);
+    elements.push(
+      <p key={`p-${i}`}>{renderInlineTokens(trimmed, abbr, allowAbbr, `p-${i}`)}</p>
+    );
     i += 1;
   }
 

@@ -11,6 +11,10 @@ import { parseExamPeriod } from './utils/examPeriod.js';
 import { signToken } from './utils/crypto.js';
 import { TtsService } from './modules/tts/service.js';
 import { splitMarkdownIntoBlocks } from './modules/tts/textNormalizer.js';
+import {
+  clearCourseAbbreviationsCache,
+  extractAbbreviationsFromMarkdown,
+} from './utils/abbreviations.js';
 
 let tmpDir: string;
 let app: ReturnType<typeof createApp>['app'];
@@ -1696,6 +1700,112 @@ describe('Gelengi API entegrasyon testleri', () => {
       service.dispose();
       miniDb.close();
       fs.rmSync(miniDir, { recursive: true, force: true });
+    }
+  });
+
+  it('sözlü özet kısaltma sözlüğünü ayrıştırır ve aynı dersteki diğer konulara öncelik sırasıyla birleştirir', async () => {
+    const parsed = extractAbbreviationsFromMarkdown(`
+# Konu
+Metin burada.
+
+### Kısaltmalar Sözlüğü
+- **BT:** Bilgisayarlı tomografi
+- **BUN:** Kan üre azotu (*Blood Urea Nitrogen*)
+- **MR / MRI:** Manyetik rezonans görüntüleme
+- **BRCA / BRCA1:** Meme kanseri geni
+- **A:** Tek harfli gürültülü kayıt atlanmalı
+- **IFN-alfa / -beta:** Kısa sonek atlanmalı
+- **123:** Sadece sayı atlanmalı
+`);
+    expect(parsed.BT).toBe('Bilgisayarlı tomografi');
+    expect(parsed.BUN).toBe('Kan üre azotu (Blood Urea Nitrogen)');
+    expect(parsed.MR).toBe('Manyetik rezonans görüntüleme');
+    expect(parsed.MRI).toBe('Manyetik rezonans görüntüleme');
+    expect(parsed.BRCA).toBe('Meme kanseri geni');
+    expect(parsed.BRCA1).toBe('Meme kanseri geni');
+    expect(parsed['IFN-alfa']).toBe('Kısa sonek atlanmalı');
+    expect(parsed['-beta']).toBeUndefined();
+    expect(parsed.A).toBeUndefined();
+    expect(parsed['123']).toBeUndefined();
+
+    // Aynı derste kardeş (-1/-2) olmayan iki konu ve farklı derste bir konu bul
+    const pair = db
+      .prepare(
+        `
+        SELECT t1.course_id AS course_id, t1.id AS t1, t2.id AS t2
+        FROM topics t1
+        JOIN topics t2 ON t2.course_id = t1.course_id AND t2.id > t1.id
+        WHERE t1.title NOT LIKE '%-1' AND t1.title NOT LIKE '%-2'
+          AND t2.title NOT LIKE '%-1' AND t2.title NOT LIKE '%-2'
+        LIMIT 1
+      `
+      )
+      .get() as { course_id: number; t1: number; t2: number } | undefined;
+    expect(pair).toBeTruthy();
+
+    const otherTopic = db
+      .prepare('SELECT id FROM topics WHERE course_id != ? ORDER BY id ASC LIMIT 1')
+      .get(pair!.course_id) as { id: number } | undefined;
+    expect(otherTopic).toBeTruthy();
+
+    const orig1 = db.prepare('SELECT oral_summary, updated_at FROM topics WHERE id = ?').get(pair!.t1) as {
+      oral_summary: string;
+      updated_at: string;
+    };
+    const orig2 = db.prepare('SELECT oral_summary, updated_at FROM topics WHERE id = ?').get(pair!.t2) as {
+      oral_summary: string;
+      updated_at: string;
+    };
+    const origOther = db
+      .prepare('SELECT oral_summary, updated_at FROM topics WHERE id = ?')
+      .get(otherTopic!.id) as { oral_summary: string; updated_at: string };
+
+    try {
+      db.prepare("UPDATE topics SET oral_summary = ?, updated_at = '2026-12-24 10:00:00' WHERE id = ?").run(
+        '### Kısaltmalar Sözlüğü\n- **ZZTEST:** Ders ortak açılımı\n- **CO:** Kardiyak debi',
+        pair!.t1
+      );
+      db.prepare("UPDATE topics SET oral_summary = ?, updated_at = '2026-12-24 10:00:01' WHERE id = ?").run(
+        '### Kısaltmalar Sözlüğü\n- **CO:** Karbonmonoksit\n- **QQTEST:** İkinci konu açılımı',
+        pair!.t2
+      );
+      db.prepare("UPDATE topics SET oral_summary = ?, updated_at = '2026-12-24 10:00:02' WHERE id = ?").run(
+        '### Kısaltmalar Sözlüğü\n- **OTHERCRS:** Başka ders kısaltması',
+        otherTopic!.id
+      );
+      clearCourseAbbreviationsCache();
+
+      const res1 = await request(app).get(`/api/curriculum/topics/${pair!.t1}`);
+      expect(res1.status).toBe(200);
+      expect(res1.body.topic.abbreviations.ZZTEST).toBe('Ders ortak açılımı');
+      expect(res1.body.topic.abbreviations.QQTEST).toBe('İkinci konu açılımı');
+      // Açık konunun kendi tanımı öncelikli olmalı
+      expect(res1.body.topic.abbreviations.CO).toBe('Kardiyak debi');
+      // Farklı dersin kısaltması sızmamalı
+      expect(res1.body.topic.abbreviations.OTHERCRS).toBeUndefined();
+
+      const res2 = await request(app).get(`/api/curriculum/topics/${pair!.t2}`);
+      expect(res2.status).toBe(200);
+      expect(res2.body.topic.abbreviations.ZZTEST).toBe('Ders ortak açılımı');
+      expect(res2.body.topic.abbreviations.CO).toBe('Karbonmonoksit');
+      expect(res2.body.topic.abbreviations.OTHERCRS).toBeUndefined();
+    } finally {
+      db.prepare('UPDATE topics SET oral_summary = ?, updated_at = ? WHERE id = ?').run(
+        orig1.oral_summary,
+        orig1.updated_at,
+        pair!.t1
+      );
+      db.prepare('UPDATE topics SET oral_summary = ?, updated_at = ? WHERE id = ?').run(
+        orig2.oral_summary,
+        orig2.updated_at,
+        pair!.t2
+      );
+      db.prepare('UPDATE topics SET oral_summary = ?, updated_at = ? WHERE id = ?').run(
+        origOther.oral_summary,
+        origOther.updated_at,
+        otherTopic!.id
+      );
+      clearCourseAbbreviationsCache();
     }
   });
 });

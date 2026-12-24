@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { ModuleContext } from '../../types.js';
 import { hasTermRole, primaryRoleLabel, requireAuth } from '../../middleware/auth.js';
 import { logAudit } from '../../utils/audit.js';
+import { getCourseAbbreviations } from '../../utils/abbreviations.js';
 import { parseCsv } from '../../utils/csv.js';
 import {
   annotateSyllabusSiblings,
@@ -510,12 +511,15 @@ export function createCurriculumRouter({ db }: ModuleContext): Router {
       )
       .all(...siblingIds);
 
+    const abbreviations = getCourseAbbreviations(db, Number(topic.course_id), canonicalId);
+
     res.json({
       topic: {
         ...topic,
         progress_status: progressStatus,
         canonical_topic_id: canonicalId,
         sibling_topic_ids: siblingIds,
+        abbreviations,
       },
       flashcards,
     });
