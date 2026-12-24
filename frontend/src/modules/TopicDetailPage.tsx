@@ -110,12 +110,7 @@ const SyncedTtsBlocksView: React.FC<{
   }, [activeBlockIndex, isPlaying]);
 
   return (
-    <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-50/70 px-3 py-1.5 text-[11px] text-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
-        <span>
-          Sadece Oku modunda sesle senkron blok görünümü açık — herhangi bir bloğa dokunarak sese o noktadan devam edebilirsin.
-        </span>
-      </div>
+    <div className="space-y-2">
       {blocks.map((block) => {
         const isActive = block.index === activeBlockIndex;
         return (
@@ -125,31 +120,18 @@ const SyncedTtsBlocksView: React.FC<{
               if (el) blockRefs.current.set(block.index, el);
               else blockRefs.current.delete(block.index);
             }}
-            role="button"
-            tabIndex={0}
-            onClick={() => onSelectBlock(block)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onSelectBlock(block);
-              }
+            onClick={() => {
+              const sel = window.getSelection?.()?.toString().trim();
+              if (sel) return;
+              onSelectBlock(block);
             }}
-            title="Bu bölümden dinlemek için tıkla"
-            className={`group relative cursor-pointer rounded-xl border p-3 transition ${
+            title="Bu bölümden dinlemek için dokun"
+            className={`cursor-pointer rounded-r-lg border-l-2 py-0.5 pl-2 -ml-2.5 pr-1.5 -mr-1.5 transition-colors duration-200 ${
               isActive
-                ? 'border-clinic-teal bg-emerald-50/80 shadow-sm ring-1 ring-clinic-teal/30 dark:border-emerald-500 dark:bg-emerald-950/40'
-                : 'border-stone-200/80 bg-white/60 hover:border-clinic-teal/50 hover:bg-stone-50/80 dark:border-stone-800 dark:bg-stone-900/30 dark:hover:border-emerald-800'
+                ? 'border-clinic-teal bg-emerald-100/75 dark:border-emerald-400 dark:bg-emerald-950/55'
+                : 'border-transparent hover:bg-stone-100/60 dark:hover:bg-stone-800/40'
             }`}
           >
-            <div className="mb-1 flex items-center justify-between text-[10px] font-semibold">
-              <span className={isActive ? 'text-clinic-teal dark:text-emerald-300' : 'text-stone-400'}>
-                {isActive ? (isPlaying ? '● Okunuyor' : '● Seçili blok') : `Blok ${block.index + 1}`}
-              </span>
-              <span className="font-mono text-stone-400 opacity-0 transition group-hover:opacity-100">
-                {Math.floor(block.startSec / 60)}:
-                {String(Math.floor(block.startSec % 60)).padStart(2, '0')} → Dinle
-              </span>
-            </div>
             <MarkdownBlock content={block.markdown} />
           </div>
         );
@@ -237,7 +219,8 @@ export const TopicDetailPage: React.FC<Props> = ({
     isPlaying: boolean;
     currentTime: number;
     activeBlockIndex: number;
-  }>({ isPlaying: false, currentTime: 0, activeBlockIndex: -1 });
+    sessionActive: boolean;
+  }>({ isPlaying: false, currentTime: 0, activeBlockIndex: -1, sessionActive: false });
   const [ttsSeekRequest, setTtsSeekRequest] = useState<{ time: number; seq: number } | null>(null);
 
   const effectiveTopicId = topic?.id ?? topicId;
@@ -761,8 +744,10 @@ export const TopicDetailPage: React.FC<Props> = ({
     { id: 'kartlar', label: `Flashcardlar (${flashcards.length})` },
   ];
 
+  const isTtsDockVisible = isNoteReadingTab(tab) && ttsPlayback.sessionActive;
+
   return (
-    <div className="space-y-4">
+    <div className={`space-y-4${isTtsDockVisible ? ' pb-28 lg:pb-24' : ''}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"
